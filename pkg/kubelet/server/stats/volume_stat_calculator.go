@@ -26,23 +26,27 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/component-helpers/storage/ephemeral"
 	"k8s.io/klog/v2"
 	stats "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/util"
+	utiltrace "k8s.io/utils/trace"
 )
 
 // volumeStatCalculator calculates volume metrics for a given pod periodically in the background and caches the result
 type volumeStatCalculator struct {
 	statsProvider Provider
 	jitterPeriod  time.Duration
-	pod           *v1.Pod
+	pod           atomic.Pointer[v1.Pod]
 	stopChannel   chan struct{}
 	startO        sync.Once
 	stopO         sync.Once
 	latest        atomic.Value
 	eventRecorder record.EventRecorder
+	actuatedState state.Reader
 }
 
 // PodVolumeStats encapsulates the VolumeStats for a pod.
@@ -53,21 +57,28 @@ type PodVolumeStats struct {
 }
 
 // newVolumeStatCalculator creates a new VolumeStatCalculator
-func newVolumeStatCalculator(statsProvider Provider, jitterPeriod time.Duration, pod *v1.Pod, eventRecorder record.EventRecorder) *volumeStatCalculator {
-	return &volumeStatCalculator{
+func newVolumeStatCalculator(statsProvider Provider, jitterPeriod time.Duration, pod *v1.Pod, eventRecorder record.EventRecorder, actuatedState state.Reader) *volumeStatCalculator {
+	c := &volumeStatCalculator{
 		statsProvider: statsProvider,
 		jitterPeriod:  jitterPeriod,
-		pod:           pod,
 		stopChannel:   make(chan struct{}),
 		eventRecorder: eventRecorder,
+		actuatedState: actuatedState,
 	}
+	c.pod.Store(pod)
+	return c
+}
+
+// SetPod updates the pod spec used to classify volumes on subsequent calculations.
+func (s *volumeStatCalculator) SetPod(pod *v1.Pod) {
+	s.pod.Store(pod)
 }
 
 // StartOnce starts pod volume calc that will occur periodically in the background until s.StopOnce is called
-func (s *volumeStatCalculator) StartOnce() *volumeStatCalculator {
+func (s *volumeStatCalculator) StartOnce(logger klog.Logger) *volumeStatCalculator {
 	s.startO.Do(func() {
 		go wait.JitterUntil(func() {
-			s.calcAndStoreStats()
+			s.calcAndStoreStats(logger)
 		}, s.jitterPeriod, 1.0, true, s.stopChannel)
 	})
 	return s
@@ -93,28 +104,96 @@ func (s *volumeStatCalculator) GetLatest() (PodVolumeStats, bool) {
 
 // calcAndStoreStats calculates PodVolumeStats for a given pod and writes the result to the s.latest cache.
 // If the pod references PVCs, the prometheus metrics for those are updated with the result.
-func (s *volumeStatCalculator) calcAndStoreStats() {
-	// Find all Volumes for the Pod
-	volumes, found := s.statsProvider.ListVolumesForPod(s.pod.UID)
-	if !found {
+func (s *volumeStatCalculator) calcAndStoreStats(logger klog.Logger) {
+	pod := s.pod.Load()
+	if pod == nil {
 		return
 	}
 
+	// Find all Volumes for the Pod
+	volumes, found := s.statsProvider.ListVolumesForPod(pod.UID)
+	blockVolumes, bvFound := s.statsProvider.ListBlockVolumesForPod(pod.UID)
+	if !found && !bvFound {
+		// Clear any previously cached stats so unmounting a running pod's last
+		// dynamic volume does not leave stale EphemeralStorage usage cached.
+		if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) && s.latest.Load() != nil {
+			s.latest.Store(PodVolumeStats{})
+		}
+		return
+	}
+
+	metricVolumes := make(map[string]volume.MetricsProvider)
+
+	if found {
+		for name, v := range volumes {
+			metricVolumes[name] = v
+		}
+	}
+	if bvFound {
+		for name, v := range blockVolumes {
+			// Only add the blockVolume if it implements the MetricsProvider interface
+			if _, ok := v.(volume.MetricsProvider); ok {
+				// Some drivers inherit the MetricsProvider interface from Filesystem
+				// mode volumes, but do not implement it for Block mode. Checking
+				// SupportsMetrics() will prevent panics in that case.
+				if v.SupportsMetrics() {
+					metricVolumes[name] = v
+				}
+			}
+		}
+	}
+
 	// Get volume specs for the pod - key'd by volume name
-	volumesSpec := make(map[string]v1.Volume)
-	for _, v := range s.pod.Spec.Volumes {
+	volumesSpec := make(map[string]v1.Volume, len(pod.Spec.Volumes))
+	for _, v := range pod.Spec.Volumes {
 		volumesSpec[v.Name] = v
+	}
+	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) {
+		// Overlay actuated volume specs unconditionally so mounted volumes (including removed volumes
+		// still being torn down, or volumes removed and re-added under the same name) are always
+		// classified against the spec actually mounted on the host.
+		var actuatedVols []v1.Volume
+		if s.actuatedState != nil {
+			actuatedVols, _ = s.actuatedState.GetPodVolumes(pod.UID)
+			for _, v := range actuatedVols {
+				volumesSpec[v.Name] = v
+			}
+		}
+		missingSpec := false
+		for name := range metricVolumes {
+			if _, exists := volumesSpec[name]; !exists {
+				missingSpec = true
+				break
+			}
+		}
+		if missingSpec {
+			if latestPod, ok := s.statsProvider.GetPodByName(pod.Namespace, pod.Name); ok && latestPod != nil && latestPod.UID == pod.UID {
+				s.SetPod(latestPod)
+				pod = latestPod
+				clear(volumesSpec)
+				for _, v := range pod.Spec.Volumes {
+					volumesSpec[v.Name] = v
+				}
+				for _, v := range actuatedVols {
+					volumesSpec[v.Name] = v
+				}
+			}
+		}
 	}
 
 	// Call GetMetrics on each Volume and copy the result to a new VolumeStats.FsStats
 	var ephemeralStats []stats.VolumeStats
 	var persistentStats []stats.VolumeStats
-	for name, v := range volumes {
-		metric, err := v.GetMetrics()
+	for name, v := range metricVolumes {
+		metric, err := func() (*volume.Metrics, error) {
+			trace := utiltrace.New(fmt.Sprintf("Calculate volume metrics of %v for pod %v/%v", name, pod.Namespace, pod.Name))
+			defer trace.LogIfLong(1 * time.Second)
+			return v.GetMetrics()
+		}()
 		if err != nil {
 			// Expected for Volumes that don't support Metrics
 			if !volume.IsNotSupported(err) {
-				klog.V(4).InfoS("Failed to calculate volume metrics", "pod", klog.KObj(s.pod), "podUID", s.pod.UID, "volumeName", name, "err", err)
+				logger.V(4).Info("Failed to calculate volume metrics", "pod", klog.KObj(pod), "podUID", pod.UID, "volumeName", name, "err", err)
 			}
 			continue
 		}
@@ -124,7 +203,12 @@ func (s *volumeStatCalculator) calcAndStoreStats() {
 		if pvcSource := volSpec.PersistentVolumeClaim; pvcSource != nil {
 			pvcRef = &stats.PVCReference{
 				Name:      pvcSource.ClaimName,
-				Namespace: s.pod.GetNamespace(),
+				Namespace: pod.GetNamespace(),
+			}
+		} else if volSpec.Ephemeral != nil {
+			pvcRef = &stats.PVCReference{
+				Name:      ephemeral.VolumeClaimName(pod, &volSpec),
+				Namespace: pod.GetNamespace(),
 			}
 		}
 		volumeStats := s.parsePodVolumeStats(name, pvcRef, metric, volSpec)
@@ -134,11 +218,6 @@ func (s *volumeStatCalculator) calcAndStoreStats() {
 			persistentStats = append(persistentStats, volumeStats)
 		}
 
-		if utilfeature.DefaultFeatureGate.Enabled(features.CSIVolumeHealth) {
-			if metric.Abnormal != nil && metric.Message != nil && (*metric.Abnormal) {
-				s.eventRecorder.Event(s.pod, v1.EventTypeWarning, "VolumeConditionAbnormal", fmt.Sprintf("Volume %s: %s", name, *metric.Message))
-			}
-		}
 	}
 
 	// Store the new stats
@@ -149,7 +228,10 @@ func (s *volumeStatCalculator) calcAndStoreStats() {
 // parsePodVolumeStats converts (internal) volume.Metrics to (external) stats.VolumeStats structures
 func (s *volumeStatCalculator) parsePodVolumeStats(podName string, pvcRef *stats.PVCReference, metric *volume.Metrics, volSpec v1.Volume) stats.VolumeStats {
 
-	var available, capacity, used, inodes, inodesFree, inodesUsed uint64
+	var (
+		available, capacity, used, inodes, inodesFree, inodesUsed uint64
+	)
+
 	if metric.Available != nil {
 		available = uint64(metric.Available.Value())
 	}
@@ -169,10 +251,12 @@ func (s *volumeStatCalculator) parsePodVolumeStats(podName string, pvcRef *stats
 		inodesUsed = uint64(metric.InodesUsed.Value())
 	}
 
-	return stats.VolumeStats{
+	volumeStats := stats.VolumeStats{
 		Name:   podName,
 		PVCRef: pvcRef,
 		FsStats: stats.FsStats{Time: metric.Time, AvailableBytes: &available, CapacityBytes: &capacity,
 			UsedBytes: &used, Inodes: &inodes, InodesFree: &inodesFree, InodesUsed: &inodesUsed},
 	}
+
+	return volumeStats
 }

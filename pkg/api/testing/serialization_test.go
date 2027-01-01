@@ -20,12 +20,12 @@ import (
 	"bytes"
 	"encoding/hex"
 	gojson "encoding/json"
-	"io/ioutil"
+	"fmt"
+	"io"
 	"math/rand"
 	"reflect"
 	"testing"
 
-	jsoniter "github.com/json-iterator/go"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
@@ -33,12 +33,14 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/conversion"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/runtime/serializer/cbor"
 	"k8s.io/apimachinery/pkg/runtime/serializer/json"
+	"k8s.io/apimachinery/pkg/runtime/serializer/protobuf"
 	"k8s.io/apimachinery/pkg/runtime/serializer/streaming"
-	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
@@ -47,12 +49,14 @@ import (
 	api "k8s.io/kubernetes/pkg/apis/core"
 	k8s_api_v1 "k8s.io/kubernetes/pkg/apis/core/v1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // fuzzInternalObject fuzzes an arbitrary runtime object using the appropriate
 // fuzzer registered with the apitesting package.
 func fuzzInternalObject(t *testing.T, forVersion schema.GroupVersion, item runtime.Object, seed int64) runtime.Object {
-	fuzzer.FuzzerFor(FuzzerFuncs, rand.NewSource(seed), legacyscheme.Codecs).Fuzz(item)
+	fuzzer.FuzzerFor(FuzzerFuncs, rand.NewSource(seed), legacyscheme.Codecs).Fill(item)
 
 	j, err := meta.TypeAccessor(item)
 	if err != nil {
@@ -150,7 +154,7 @@ func TestSpecificKind(t *testing.T) {
 	roundtrip.RoundTripSpecificKind(t, internalGVK, legacyscheme.Scheme, legacyscheme.Codecs, fuzzer, nil)
 }
 
-var nonRoundTrippableTypes = sets.NewString(
+var nonRoundTrippableTypes = sets.New[string](
 	"ExportOptions",
 	"GetOptions",
 	// WatchEvent does not include kind and version and can only be deserialized
@@ -254,7 +258,7 @@ func TestEncodePtr(t *testing.T) {
 		t.Fatalf("Got wrong type")
 	}
 	if !apiequality.Semantic.DeepEqual(obj2, pod) {
-		t.Errorf("\nExpected:\n\n %#v,\n\nGot:\n\n %#vDiff: %v\n\n", pod, obj2, diff.ObjectDiff(obj2, pod))
+		t.Errorf("\nExpected:\n\n %#v,\n\nGot:\n\n %#vDiff: %v\n\n", pod, obj2, cmp.Diff(obj2, pod))
 	}
 }
 
@@ -332,7 +336,7 @@ func TestUnversionedTypes(t *testing.T) {
 func TestObjectWatchFraming(t *testing.T) {
 	f := fuzzer.FuzzerFor(FuzzerFuncs, rand.NewSource(benchmarkSeed), legacyscheme.Codecs)
 	secret := &api.Secret{}
-	f.Fuzz(secret)
+	f.Fill(secret)
 	if secret.Data == nil {
 		secret.Data = map[string][]byte{}
 	}
@@ -364,7 +368,7 @@ func TestObjectWatchFraming(t *testing.T) {
 		if n, err := w.Write(obj.Bytes()); err != nil || n != len(obj.Bytes()) {
 			t.Fatal(err)
 		}
-		sr := streaming.NewDecoder(framer.NewFrameReader(ioutil.NopCloser(out)), s)
+		sr := streaming.NewDecoder(framer.NewFrameReader(io.NopCloser(out)), s)
 		resultSecret := &v1.Secret{}
 		res, _, err := sr.Decode(nil, resultSecret)
 		if err != nil {
@@ -373,7 +377,7 @@ func TestObjectWatchFraming(t *testing.T) {
 		resultSecret.Kind = "Secret"
 		resultSecret.APIVersion = "v1"
 		if !apiequality.Semantic.DeepEqual(v1secret, res) {
-			t.Fatalf("objects did not match: %s", diff.ObjectGoPrintDiff(v1secret, res))
+			t.Fatalf("objects did not match: %s", cmp.Diff(v1secret, res))
 		}
 
 		// write a watch event through the frame writer and read it back in
@@ -393,7 +397,7 @@ func TestObjectWatchFraming(t *testing.T) {
 		if n, err := w.Write(obj.Bytes()); err != nil || n != len(obj.Bytes()) {
 			t.Fatal(err)
 		}
-		sr = streaming.NewDecoder(framer.NewFrameReader(ioutil.NopCloser(out)), s)
+		sr = streaming.NewDecoder(framer.NewFrameReader(io.NopCloser(out)), s)
 		outEvent := &metav1.WatchEvent{}
 		_, _, err = sr.Decode(nil, outEvent)
 		if err != nil || outEvent.Type != string(watch.Added) {
@@ -407,7 +411,7 @@ func TestObjectWatchFraming(t *testing.T) {
 		}
 
 		if !apiequality.Semantic.DeepEqual(secret, outEvent.Object.Object) {
-			t.Fatalf("%s: did not match after frame decoding: %s", info.MediaType, diff.ObjectGoPrintDiff(secret, outEvent.Object.Object))
+			t.Fatalf("%s: did not match after frame decoding: %s", info.MediaType, cmp.Diff(secret, outEvent.Object.Object))
 		}
 	}
 }
@@ -419,7 +423,7 @@ func benchmarkItems(b *testing.B) []v1.Pod {
 	items := make([]v1.Pod, 10)
 	for i := range items {
 		var pod api.Pod
-		apiObjectFuzzer.Fuzz(&pod)
+		apiObjectFuzzer.Fill(&pod)
 		pod.Spec.InitContainers, pod.Status.InitContainerStatuses = nil, nil
 		out, err := legacyscheme.Scheme.ConvertToVersion(&pod, v1.SchemeGroupVersion)
 		if err != nil {
@@ -435,7 +439,7 @@ func benchmarkItemsList(b *testing.B, numItems int) v1.PodList {
 	items := make([]v1.Pod, numItems)
 	for i := range items {
 		var pod api.Pod
-		apiObjectFuzzer.Fuzz(&pod)
+		apiObjectFuzzer.Fill(&pod)
 		pod.Spec.InitContainers, pod.Status.InitContainerStatuses = nil, nil
 		out, err := legacyscheme.Scheme.ConvertToVersion(&pod, v1.SchemeGroupVersion)
 		if err != nil {
@@ -588,59 +592,6 @@ func BenchmarkDecodeIntoJSON(b *testing.B) {
 	b.StopTimer()
 }
 
-// BenchmarkDecodeIntoJSONCodecGenConfigFast provides a baseline
-// for JSON decode performance with jsoniter.ConfigFast
-func BenchmarkDecodeIntoJSONCodecGenConfigFast(b *testing.B) {
-	kcodec := legacyscheme.Codecs.LegacyCodec(v1.SchemeGroupVersion)
-	items := benchmarkItems(b)
-	width := len(items)
-	encoded := make([][]byte, width)
-	for i := range items {
-		data, err := runtime.Encode(kcodec, &items[i])
-		if err != nil {
-			b.Fatal(err)
-		}
-		encoded[i] = data
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		obj := v1.Pod{}
-		if err := jsoniter.ConfigFastest.Unmarshal(encoded[i%width], &obj); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-}
-
-// BenchmarkDecodeIntoJSONCodecGenConfigCompatibleWithStandardLibrary provides a
-// baseline for JSON decode performance with
-// jsoniter.ConfigCompatibleWithStandardLibrary, but with case sensitivity set
-// to true
-func BenchmarkDecodeIntoJSONCodecGenConfigCompatibleWithStandardLibrary(b *testing.B) {
-	kcodec := legacyscheme.Codecs.LegacyCodec(v1.SchemeGroupVersion)
-	items := benchmarkItems(b)
-	width := len(items)
-	encoded := make([][]byte, width)
-	for i := range items {
-		data, err := runtime.Encode(kcodec, &items[i])
-		if err != nil {
-			b.Fatal(err)
-		}
-		encoded[i] = data
-	}
-
-	b.ResetTimer()
-	iter := json.CaseSensitiveJSONIterator()
-	for i := 0; i < b.N; i++ {
-		obj := v1.Pod{}
-		if err := iter.Unmarshal(encoded[i%width], &obj); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-}
-
 // BenchmarkEncodeYAMLMarshal provides a baseline for regular YAML encode performance
 func BenchmarkEncodeYAMLMarshal(b *testing.B) {
 	items := benchmarkItems(b)
@@ -676,4 +627,162 @@ func BenchmarkDecodeIntoYAML(b *testing.B) {
 		}
 	}
 	b.StopTimer()
+}
+
+func BenchmarkSerializer(b *testing.B) {
+	items := benchmarkItems(b)
+	width := len(items)
+
+	pods := make([]runtime.Object, width)
+	for i := range items {
+		pods[i] = &items[i]
+	}
+
+	unstructureds := make([]runtime.Object, width)
+	for i := range pods {
+		c, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pods[i])
+		if err != nil {
+			b.Fatal(err)
+		}
+		unstructureds[i] = &unstructured.Unstructured{Object: c}
+	}
+
+	for offset, tc := range []struct {
+		s      runtime.Serializer
+		corpus []runtime.Object
+	}{
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{}),
+			corpus: pods,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{}),
+			corpus: unstructureds,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Strict: true, Pretty: true}),
+			corpus: pods,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Strict: true, Pretty: true}),
+			corpus: unstructureds,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Strict: true}),
+			corpus: pods,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Strict: true}),
+			corpus: unstructureds,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Pretty: true}),
+			corpus: pods,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Pretty: true}),
+			corpus: unstructureds,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Yaml: true}),
+			corpus: pods,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Yaml: true}),
+			corpus: unstructureds,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Yaml: true, Strict: true}),
+			corpus: pods,
+		},
+		{
+			s:      json.NewSerializerWithOptions(json.DefaultMetaFactory, legacyscheme.Scheme, legacyscheme.Scheme, json.SerializerOptions{Yaml: true, Strict: true}),
+			corpus: unstructureds,
+		},
+		{
+			s:      unstructured.UnstructuredJSONScheme,
+			corpus: unstructureds,
+		},
+		{
+			s:      protobuf.NewSerializer(legacyscheme.Scheme, legacyscheme.Scheme),
+			corpus: pods,
+		},
+		{
+			s:      cbor.NewSerializer(legacyscheme.Scheme, legacyscheme.Scheme),
+			corpus: pods,
+		},
+		{
+			s:      cbor.NewSerializer(legacyscheme.Scheme, legacyscheme.Scheme),
+			corpus: unstructureds,
+		},
+		{
+			s:      cbor.NewSerializer(legacyscheme.Scheme, legacyscheme.Scheme, cbor.Strict(true)),
+			corpus: pods,
+		},
+		{
+			s:      cbor.NewSerializer(legacyscheme.Scheme, legacyscheme.Scheme, cbor.Strict(true)),
+			corpus: unstructureds,
+		},
+	} {
+		if len(tc.corpus) == 0 {
+			b.Fatalf("case at offset %d has empty corpus", offset)
+		}
+
+		// For benchstat-friendliness, sub-benchmark names follow the convention from:
+		// https://go.googlesource.com/proposal/+/master/design/14313-benchmark-format.md#benchmark-name-configuration
+		b.Run(fmt.Sprintf("id=%s/type=%s", tc.s.Identifier(), reflect.TypeOf(tc.corpus[0]).Elem().Name()), func(b *testing.B) {
+			b.Run("action=encode", func(b *testing.B) {
+				b.ReportAllocs()
+
+				var i int
+				for b.Loop() {
+					if err := tc.s.Encode(tc.corpus[i%width], io.Discard); err != nil {
+						b.Fatal(err)
+					}
+					i++
+				}
+			})
+
+			if nde, ok := tc.s.(runtime.NondeterministicEncoder); ok {
+				b.Run("action=encode-nondeterministic", func(b *testing.B) {
+					b.ReportAllocs()
+
+					var i int
+					for b.Loop() {
+						if err := nde.EncodeNondeterministic(tc.corpus[i%width], io.Discard); err != nil {
+							b.Fatal(err)
+						}
+						i++
+					}
+				})
+			}
+
+			b.Run("action=decode", func(b *testing.B) {
+				b.ReportAllocs()
+
+				var buf bytes.Buffer
+				encoded := make([][]byte, width)
+				for i := range tc.corpus {
+					buf.Reset()
+					if err := tc.s.Encode(tc.corpus[i], &buf); err != nil {
+						b.Fatal(err)
+					}
+					encoded[i] = make([]byte, buf.Len())
+					copy(encoded[i], buf.Bytes())
+				}
+
+				gvk := tc.corpus[0].GetObjectKind().GroupVersionKind()
+
+				var i int
+				for b.Loop() {
+					into := reflect.New(reflect.TypeOf(tc.corpus[0]).Elem()).Interface().(runtime.Object)
+					_, _, err := tc.s.Decode(encoded[i%width], &gvk, into)
+					if err != nil {
+						b.Fatal(err)
+					}
+					i++
+				}
+			})
+		})
+	}
 }

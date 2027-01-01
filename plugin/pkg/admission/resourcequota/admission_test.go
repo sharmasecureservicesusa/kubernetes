@@ -26,8 +26,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/admission"
+	genericadmissioninitializer "k8s.io/apiserver/pkg/admission/initializer"
 	"k8s.io/apiserver/pkg/admission/plugin/resourcequota"
 	resourcequotaapi "k8s.io/apiserver/pkg/admission/plugin/resourcequota/apis/resourcequota"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -38,6 +41,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
+	controlplaneadmission "k8s.io/kubernetes/pkg/controlplane/apiserver/admission"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/quota/v1/install"
 )
@@ -55,6 +59,13 @@ func getResourceList(cpu, memory string) api.ResourceList {
 
 func getResourceRequirements(requests, limits api.ResourceList) api.ResourceRequirements {
 	res := api.ResourceRequirements{}
+	res.Requests = requests
+	res.Limits = limits
+	return res
+}
+
+func getVolumeResourceRequirements(requests, limits api.ResourceList) api.VolumeResourceRequirements {
+	res := api.VolumeResourceRequirements{}
 	res.Requests = requests
 	res.Limits = limits
 	return res
@@ -83,7 +94,7 @@ func validPodWithPriority(name string, numContainers int, resources api.Resource
 	return pod
 }
 
-func validPersistentVolumeClaim(name string, resources api.ResourceRequirements) *api.PersistentVolumeClaim {
+func validPersistentVolumeClaim(name string, resources api.VolumeResourceRequirements) *api.PersistentVolumeClaim {
 	return &api.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"},
 		Spec: api.PersistentVolumeClaimSpec{
@@ -100,17 +111,23 @@ func createHandlerWithConfig(kubeClient kubernetes.Interface, informerFactory in
 	if config == nil {
 		config = &resourcequotaapi.Configuration{}
 	}
-	quotaConfiguration := install.NewQuotaConfigurationForAdmission()
-
-	handler, err := resourcequota.NewResourceQuota(config, 5, stopCh)
+	quotaConfiguration, err := install.NewQuotaConfigurationForAdmission(informerFactory, nil)
 	if err != nil {
 		return nil, err
 	}
-	handler.SetExternalKubeClientSet(kubeClient)
-	handler.SetExternalKubeInformerFactory(informerFactory)
-	handler.SetQuotaConfiguration(quotaConfiguration)
 
-	return handler, nil
+	handler, err := resourcequota.NewResourceQuota(config, 5)
+	if err != nil {
+		return nil, err
+	}
+
+	initializers := admission.PluginInitializers{
+		genericadmissioninitializer.New(kubeClient, nil, informerFactory, nil, nil, nil, stopCh, nil),
+		controlplaneadmission.NewPluginInitializer(quotaConfiguration, nil),
+	}
+	initializers.Initialize(handler)
+
+	return handler, admission.ValidateInitialization(handler)
 }
 
 // TestAdmissionIgnoresDelete verifies that the admission controller ignores delete operations
@@ -408,8 +425,6 @@ func TestAdmitHandlesNegativePVCUpdates(t *testing.T) {
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 
-	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ExpandPersistentVolumes, true)()
-
 	kubeClient := fake.NewSimpleClientset(resourceQuota)
 	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
 
@@ -423,14 +438,14 @@ func TestAdmitHandlesNegativePVCUpdates(t *testing.T) {
 	oldPVC := &api.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "pvc-to-update", Namespace: "test", ResourceVersion: "1"},
 		Spec: api.PersistentVolumeClaimSpec{
-			Resources: getResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("10Gi")}, api.ResourceList{}),
+			Resources: getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("10Gi")}, api.ResourceList{}),
 		},
 	}
 
 	newPVC := &api.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "pvc-to-update", Namespace: "test"},
 		Spec: api.PersistentVolumeClaimSpec{
-			Resources: getResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("5Gi")}, api.ResourceList{}),
+			Resources: getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("5Gi")}, api.ResourceList{}),
 		},
 	}
 
@@ -458,8 +473,6 @@ func TestAdmitHandlesPVCUpdates(t *testing.T) {
 		},
 	}
 
-	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ExpandPersistentVolumes, true)()
-
 	// start up quota system
 	stopCh := make(chan struct{})
 	defer close(stopCh)
@@ -477,14 +490,14 @@ func TestAdmitHandlesPVCUpdates(t *testing.T) {
 	oldPVC := &api.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "pvc-to-update", Namespace: "test", ResourceVersion: "1"},
 		Spec: api.PersistentVolumeClaimSpec{
-			Resources: getResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("10Gi")}, api.ResourceList{}),
+			Resources: getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("10Gi")}, api.ResourceList{}),
 		},
 	}
 
 	newPVC := &api.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "pvc-to-update", Namespace: "test"},
 		Spec: api.PersistentVolumeClaimSpec{
-			Resources: getResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("15Gi")}, api.ResourceList{}),
+			Resources: getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("15Gi")}, api.ResourceList{}),
 		},
 	}
 
@@ -661,6 +674,135 @@ func TestAdmitExceedQuotaLimit(t *testing.T) {
 	err = handler.Validate(context.TODO(), admission.NewAttributesRecord(newPod, nil, api.Kind("Pod").WithVersion("version"), newPod.Namespace, newPod.Name, corev1.Resource("pods").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil), nil)
 	if err == nil {
 		t.Errorf("Expected an error exceeding quota")
+	}
+}
+
+func TestAdmitExceedQuotaLimitWithLargeExponent(t *testing.T) {
+	resourceQuota := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "quota", Namespace: "test", ResourceVersion: "124"},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("10Gi"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourceMemory: resource.MustParse("0"),
+			},
+		},
+	}
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	kubeClient := fake.NewSimpleClientset(resourceQuota)
+	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+
+	handler, err := createHandler(kubeClient, informerFactory, stopCh)
+	if err != nil {
+		t.Errorf("Error occurred while creating admission plugin: %v", err)
+	}
+
+	if err := informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(resourceQuota); err != nil {
+		t.Fatal(err)
+	}
+	newPod := validPod("not-allowed-pod", 2, getResourceRequirements(getResourceList("", "1Gi"), getResourceList("", "")))
+	newPod.Spec.Containers[1].Resources = getResourceRequirements(getResourceList("", "1e2147483646"), getResourceList("", ""))
+	err = handler.Validate(context.TODO(), admission.NewAttributesRecord(newPod, nil, api.Kind("Pod").WithVersion("version"), newPod.Namespace, newPod.Name, corev1.Resource("pods").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil), nil)
+	if want := "exceeded quota: quota, requested: memory=1000000000000000000000000000010e2147483616"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Validate() error = %v, want an error containing %q", err, want)
+	}
+}
+
+// TestAdmitDynamicContainers verifies that containers added or removed through the pods/dynamic
+// subresource are charged against quota like a resize.
+func TestAdmitDynamicContainers(t *testing.T) {
+	oldPod := validPod("pod", 1, getResourceRequirements(getResourceList("1", "1Gi"), getResourceList("1", "1Gi")))
+	oldPod.ResourceVersion = "1"
+	oldPod.Spec.Containers[0].Name = "c0"
+	withAdded := func(resources api.ResourceRequirements) *api.Pod {
+		pod := oldPod.DeepCopy()
+		pod.Spec.Containers = append(pod.Spec.Containers, api.Container{Name: "added", Image: "foo", Resources: resources})
+		return pod
+	}
+	withRemoved := oldPod.DeepCopy()
+	withRemoved.Spec.Containers = []api.Container{{Name: "replacement", Image: "foo", Resources: getResourceRequirements(getResourceList("500m", "1Gi"), getResourceList("500m", "1Gi"))}}
+
+	testCases := []struct {
+		name          string
+		pod           *api.Pod
+		expectErr     string
+		expectUsedCPU string // empty if no quota update is expected
+	}{{
+		name:          "added container within quota",
+		pod:           withAdded(getResourceRequirements(getResourceList("1", "1Gi"), getResourceList("1", "1Gi"))),
+		expectUsedCPU: "2",
+	}, {
+		name:      "added container exceeding quota",
+		pod:       withAdded(getResourceRequirements(getResourceList("2500m", "1Gi"), getResourceList("2500m", "1Gi"))),
+		expectErr: "exceeded quota",
+	}, {
+		name:      "added container missing required resources",
+		pod:       withAdded(api.ResourceRequirements{}),
+		expectErr: "must specify",
+	}, {
+		name: "replaced container with lower usage",
+		pod:  withRemoved,
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resourceQuota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "quota", Namespace: "test", ResourceVersion: "124"},
+				Status: corev1.ResourceQuotaStatus{
+					Hard: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("3"),
+						corev1.ResourceMemory: resource.MustParse("100Gi"),
+					},
+					Used: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("1Gi"),
+					},
+				},
+			}
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			kubeClient := fake.NewSimpleClientset(resourceQuota)
+			informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+			handler, err := createHandler(kubeClient, informerFactory, stopCh)
+			if err != nil {
+				t.Fatalf("Error occurred while creating admission plugin: %v", err)
+			}
+			if err := informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(resourceQuota); err != nil {
+				t.Fatal(err)
+			}
+
+			err = handler.Validate(t.Context(), admission.NewAttributesRecord(tc.pod, oldPod, api.Kind("Pod").WithVersion("version"), tc.pod.Namespace, tc.pod.Name, corev1.Resource("pods").WithVersion("version"), "dynamic", admission.Update, &metav1.UpdateOptions{}, false, nil), nil)
+			if tc.expectErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.expectErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.expectErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			var updated *corev1.ResourceQuota
+			for _, action := range removeListWatch(kubeClient.Actions()) {
+				if update, ok := action.(testcore.UpdateAction); ok {
+					updated = update.GetObject().(*corev1.ResourceQuota)
+				}
+			}
+			if tc.expectUsedCPU == "" {
+				if updated != nil {
+					t.Errorf("unexpected quota update: %v", updated.Status.Used)
+				}
+				return
+			}
+			if updated == nil {
+				t.Fatal("expected a quota update")
+			}
+			if used := updated.Status.Used[corev1.ResourceCPU]; used.String() != tc.expectUsedCPU {
+				t.Errorf("expected used cpu %s, got %s", tc.expectUsedCPU, used.String())
+			}
+		})
 	}
 }
 
@@ -852,6 +994,626 @@ func TestAdmitBelowTerminatingQuotaLimit(t *testing.T) {
 		if expectedValue != actualValue {
 			t.Errorf("Usage Used: Key: %v, Expected: %v, Actual: %v", k, expectedValue, actualValue)
 		}
+	}
+}
+
+// TestAdmitBelowTerminatingQuotaLimitWhenPodScopeUpdated ensures that terminating pods are charged to the right quota.
+// It creates a terminating and non-terminating quota, and changes an existing pod to be terminating.
+// It ensures that the terminating quota is incremented, and the non-terminating quota is not.
+//
+// The Quota admission is intended to fail "high" in this case, and depends on a controller reconciling actual persisted
+// use to lower / free the reserved quota. We need always overcount in the admission plugin if something later causes
+// the request to be rejected, so you can not reduce quota with requests that aren't completed.
+func TestAdmitBelowTerminatingQuotaLimitWhenPodScopeUpdated(t *testing.T) {
+	resourceQuotaNonTerminating := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "quota-non-terminating", Namespace: "test", ResourceVersion: "124"},
+		Spec: corev1.ResourceQuotaSpec{
+			Scopes: []corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeNotTerminating},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("3"),
+				corev1.ResourceMemory: resource.MustParse("100Gi"),
+				corev1.ResourcePods:   resource.MustParse("5"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("50Gi"),
+				corev1.ResourcePods:   resource.MustParse("3"),
+			},
+		},
+	}
+	resourceQuotaTerminating := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "quota-terminating", Namespace: "test", ResourceVersion: "124"},
+		Spec: corev1.ResourceQuotaSpec{
+			Scopes: []corev1.ResourceQuotaScope{corev1.ResourceQuotaScopeTerminating},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("3"),
+				corev1.ResourceMemory: resource.MustParse("100Gi"),
+				corev1.ResourcePods:   resource.MustParse("5"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("50Gi"),
+				corev1.ResourcePods:   resource.MustParse("3"),
+			},
+		},
+	}
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	kubeClient := fake.NewSimpleClientset(resourceQuotaTerminating, resourceQuotaNonTerminating)
+	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+
+	handler, err := createHandler(kubeClient, informerFactory, stopCh)
+	if err != nil {
+		t.Errorf("Error occurred while creating admission plugin: %v", err)
+	}
+
+	err = informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(resourceQuotaNonTerminating)
+	if err != nil {
+		t.Errorf("Error occurred while adding resource quota to the indexer: %v", err)
+	}
+	err = informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(resourceQuotaTerminating)
+	if err != nil {
+		t.Errorf("Error occurred while adding resource quota to the indexer: %v", err)
+	}
+
+	// old pod belonged to the non-terminating scope, but updated version belongs to the terminating scope
+	existingPod := validPod("allowed-pod", 1, getResourceRequirements(getResourceList("100m", "2Gi"), getResourceList("", "")))
+	existingPod.ResourceVersion = "1"
+	newPod := validPod("allowed-pod", 1, getResourceRequirements(getResourceList("100m", "2Gi"), getResourceList("", "")))
+	activeDeadlineSeconds := int64(30)
+	newPod.Spec.ActiveDeadlineSeconds = &activeDeadlineSeconds
+	err = handler.Validate(context.TODO(), admission.NewAttributesRecord(newPod, existingPod, api.Kind("Pod").WithVersion("version"), newPod.Namespace, newPod.Name, corev1.Resource("pods").WithVersion("version"), "", admission.Update, &metav1.CreateOptions{}, false, nil), nil)
+	if err != nil {
+		t.Errorf("Unexpected error: %v", err)
+	}
+	if len(kubeClient.Actions()) == 0 {
+		t.Errorf("Expected a client action")
+	}
+
+	expectedActionSet := sets.NewString(
+		strings.Join([]string{"update", "resourcequotas", "status"}, "-"),
+	)
+	actionSet := sets.NewString()
+	for _, action := range kubeClient.Actions() {
+		actionSet.Insert(strings.Join([]string{action.GetVerb(), action.GetResource().Resource, action.GetSubresource()}, "-"))
+	}
+	if !actionSet.HasAll(expectedActionSet.List()...) {
+		t.Errorf("Expected actions:\n%v\n but got:\n%v\nDifference:\n%v", expectedActionSet, actionSet, expectedActionSet.Difference(actionSet))
+	}
+
+	decimatedActions := removeListWatch(kubeClient.Actions())
+	lastActionIndex := len(decimatedActions) - 1
+	usage := decimatedActions[lastActionIndex].(testcore.UpdateAction).GetObject().(*corev1.ResourceQuota)
+
+	// ensure only the quota-terminating was updated
+	if usage.Name != resourceQuotaTerminating.Name {
+		t.Errorf("Incremented the wrong quota, expected %v, actual %v", resourceQuotaTerminating.Name, usage.Name)
+	}
+
+	expectedUsage := corev1.ResourceQuota{
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("3"),
+				corev1.ResourceMemory: resource.MustParse("100Gi"),
+				corev1.ResourcePods:   resource.MustParse("5"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1100m"),
+				corev1.ResourceMemory: resource.MustParse("52Gi"),
+				corev1.ResourcePods:   resource.MustParse("4"),
+			},
+		},
+	}
+	for k, v := range expectedUsage.Status.Used {
+		actual := usage.Status.Used[k]
+		actualValue := actual.String()
+		expectedValue := v.String()
+		if expectedValue != actualValue {
+			t.Errorf("Usage Used: Key: %v, Expected: %v, Actual: %v", k, expectedValue, actualValue)
+		}
+	}
+}
+
+// TestAdmitBelowVolumeAttributesClassQuotaLimit ensures that pvcs with a given vac are charged to the right quota.
+// It creates a glod and silver quota, and creates a pvc with the glod class.
+// It ensures that the glod quota is incremented, and the silver quota is not.
+func TestAdmitBelowVolumeAttributesClassQuotaLimit(t *testing.T) {
+	classGold := "gold"
+	classSilver := "silver"
+
+	resourceQuotaGold := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "quota-gold", Namespace: "test", ResourceVersion: "124"},
+		Spec: corev1.ResourceQuotaSpec{
+			ScopeSelector: &corev1.ScopeSelector{
+				MatchExpressions: []corev1.ScopedResourceSelectorRequirement{
+					{
+						ScopeName: corev1.ResourceQuotaScopeVolumeAttributesClass,
+						Operator:  corev1.ScopeSelectorOpIn,
+						Values:    []string{classGold},
+					},
+				},
+			},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("3"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("100Gi"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+			},
+		},
+	}
+	resourceQuotaSilver := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "quota-silver", Namespace: "test", ResourceVersion: "124"},
+		Spec: corev1.ResourceQuotaSpec{
+			ScopeSelector: &corev1.ScopeSelector{
+				MatchExpressions: []corev1.ScopedResourceSelectorRequirement{
+					{
+						ScopeName: corev1.ResourceQuotaScopeVolumeAttributesClass,
+						Operator:  corev1.ScopeSelectorOpIn,
+						Values:    []string{classSilver},
+					},
+				},
+			},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("3"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("100Gi"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+			},
+		},
+	}
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	kubeClient := fake.NewSimpleClientset(resourceQuotaGold, resourceQuotaSilver)
+	informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+
+	handler, err := createHandler(kubeClient, informerFactory, stopCh)
+	if err != nil {
+		t.Errorf("Error occurred while creating admission plugin: %v", err)
+	}
+
+	err = informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(resourceQuotaGold)
+	if err != nil {
+		t.Errorf("Error occurred while adding resource quota to the indexer: %v", err)
+	}
+	err = informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(resourceQuotaSilver)
+	if err != nil {
+		t.Errorf("Error occurred while adding resource quota to the indexer: %v", err)
+	}
+
+	// create a pvc that references the gold class
+	newPvc := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+	newPvc.Spec.VolumeAttributesClassName = &classGold
+	err = handler.Validate(context.TODO(), admission.NewAttributesRecord(newPvc, nil, api.Kind("PersistentVolumeClaim").WithVersion("version"), newPvc.Namespace, newPvc.Name, corev1.Resource("persistentvolumeclaims").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil), nil)
+	if err != nil {
+		t.Errorf("Unexpected error: %v", err)
+	}
+	if len(kubeClient.Actions()) == 0 {
+		t.Errorf("Expected a client action")
+	}
+
+	expectedActionSet := sets.NewString(
+		strings.Join([]string{"update", "resourcequotas", "status"}, "-"),
+	)
+	actionSet := sets.NewString()
+	for _, action := range kubeClient.Actions() {
+		actionSet.Insert(strings.Join([]string{action.GetVerb(), action.GetResource().Resource, action.GetSubresource()}, "-"))
+	}
+	if !actionSet.HasAll(expectedActionSet.List()...) {
+		t.Errorf("Expected actions:\n%v\n but got:\n%v\nDifference:\n%v", expectedActionSet, actionSet, expectedActionSet.Difference(actionSet))
+	}
+
+	decimatedActions := removeListWatch(kubeClient.Actions())
+	lastActionIndex := len(decimatedActions) - 1
+	usage := decimatedActions[lastActionIndex].(testcore.UpdateAction).GetObject().(*corev1.ResourceQuota)
+
+	// ensure only the quota-gold was updated
+	if usage.Name != resourceQuotaGold.Name {
+		t.Errorf("Incremented the wrong quota, expected %v, actual %v", resourceQuotaGold.Name, usage.Name)
+	}
+
+	expectedUsage := corev1.ResourceQuota{
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("3"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("100Gi"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("2"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("11Gi"),
+			},
+		},
+	}
+	for k, v := range expectedUsage.Status.Used {
+		actual := usage.Status.Used[k]
+		actualValue := actual.String()
+		expectedValue := v.String()
+		if expectedValue != actualValue {
+			t.Errorf("Usage Used: Key: %v, Expected: %v, Actual: %v", k, expectedValue, actualValue)
+		}
+	}
+}
+
+// TestAdmitBelowVolumeAttributesClassQuotaLimitWhenPVCScopeUpdated ensures that pvcs with a given vac are charged to the right quota.
+// It creates three quotas, gold, silver, and copper, and changes the pvc to reference the different classes.
+// It ensures that the expected quota is incremented, and others are not.
+//
+// The Quota admission is intended to fail "high" in this case, and depends on a controller reconciling actual persisted
+// use to lower / free the reserved quota. We need always overcount in the admission plugin if something later causes
+// the request to be rejected, so you can not reduce quota with requests that aren't completed.
+func TestAdmitBelowVolumeAttributesClassQuotaLimitWhenPVCScopeUpdated(t *testing.T) {
+	classGold := "gold"
+	classSilver := "silver"
+	classCopper := "copper"
+
+	resourceQuotaGold := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "quota-gold", Namespace: "test", ResourceVersion: "124"},
+		Spec: corev1.ResourceQuotaSpec{
+			ScopeSelector: &corev1.ScopeSelector{
+				MatchExpressions: []corev1.ScopedResourceSelectorRequirement{
+					{
+						ScopeName: corev1.ResourceQuotaScopeVolumeAttributesClass,
+						Operator:  corev1.ScopeSelectorOpIn,
+						Values:    []string{classGold},
+					},
+				},
+			},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("3"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("100Gi"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+			},
+		},
+	}
+	resourceQuotaSilver := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "quota-silver", Namespace: "test", ResourceVersion: "124"},
+		Spec: corev1.ResourceQuotaSpec{
+			ScopeSelector: &corev1.ScopeSelector{
+				MatchExpressions: []corev1.ScopedResourceSelectorRequirement{
+					{
+						ScopeName: corev1.ResourceQuotaScopeVolumeAttributesClass,
+						Operator:  corev1.ScopeSelectorOpIn,
+						Values:    []string{classSilver},
+					},
+				},
+			},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("3"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("100Gi"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+			},
+		},
+	}
+	resourceQuotaCopper := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "quota-copper", Namespace: "test", ResourceVersion: "124"},
+		Spec: corev1.ResourceQuotaSpec{
+			ScopeSelector: &corev1.ScopeSelector{
+				MatchExpressions: []corev1.ScopedResourceSelectorRequirement{
+					{
+						ScopeName: corev1.ResourceQuotaScopeVolumeAttributesClass,
+						Operator:  corev1.ScopeSelectorOpIn,
+						Values:    []string{classCopper},
+					},
+				},
+			},
+		},
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("3"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("100Gi"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+			},
+		},
+	}
+
+	expectedUsage := corev1.ResourceQuota{
+		Status: corev1.ResourceQuotaStatus{
+			Hard: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("3"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("100Gi"),
+			},
+			Used: corev1.ResourceList{
+				corev1.ResourcePersistentVolumeClaims: resource.MustParse("2"),
+				corev1.ResourceRequestsStorage:        resource.MustParse("11Gi"),
+			},
+		},
+	}
+
+	testCases := []struct {
+		desc              string
+		existingQuotas    []runtime.Object
+		subresource       string
+		claims            func() (*api.PersistentVolumeClaim, *api.PersistentVolumeClaim)
+		expectedActionSet sets.Set[string]
+		expectedQuotaName string
+		expectedUsage     corev1.ResourceQuota
+	}{
+		{
+			desc:           "update the desired class of a pvc from nil to gold",
+			existingQuotas: []runtime.Object{resourceQuotaGold, resourceQuotaSilver, resourceQuotaCopper},
+			claims: func() (*api.PersistentVolumeClaim, *api.PersistentVolumeClaim) {
+				// old pvc didn't reference any class
+				existingPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				existingPVC.ResourceVersion = "1"
+				existingPVC.Status.Phase = api.ClaimBound
+
+				// updated version references a single class: gold.
+				newPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				newPVC.Spec.VolumeAttributesClassName = &classGold
+				newPVC.Status.Phase = api.ClaimBound
+				return existingPVC, newPVC
+			},
+			expectedActionSet: sets.New(
+				strings.Join([]string{"update", "resourcequotas", "status"}, "-"),
+			),
+			expectedQuotaName: resourceQuotaGold.Name,
+			expectedUsage:     expectedUsage,
+		},
+		{
+			desc:           "update the target class of a pvc to gold ",
+			existingQuotas: []runtime.Object{resourceQuotaGold, resourceQuotaSilver, resourceQuotaCopper},
+			subresource:    "status",
+			claims: func() (*api.PersistentVolumeClaim, *api.PersistentVolumeClaim) {
+				// old pvc referenced a single class: gold.
+				existingPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				existingPVC.ResourceVersion = "1"
+				existingPVC.Spec.VolumeAttributesClassName = &classGold
+				existingPVC.Status.Phase = api.ClaimBound
+
+				// updated version references a single class: gold. same as the old pvc.
+				newPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				newPVC.Spec.VolumeAttributesClassName = &classGold
+				newPVC.Status.Phase = api.ClaimBound
+				newPVC.Status.ModifyVolumeStatus = &api.ModifyVolumeStatus{TargetVolumeAttributesClassName: classGold}
+				return existingPVC, newPVC
+			},
+			expectedActionSet: sets.New[string](),
+			expectedQuotaName: "",
+		},
+		{
+			desc:           "update the current class of a pvc from nil to gold",
+			existingQuotas: []runtime.Object{resourceQuotaGold, resourceQuotaSilver, resourceQuotaCopper},
+			subresource:    "status",
+			claims: func() (*api.PersistentVolumeClaim, *api.PersistentVolumeClaim) {
+				// old pvc referenced a single class: gold.
+				existingPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				existingPVC.ResourceVersion = "1"
+				existingPVC.Spec.VolumeAttributesClassName = &classGold
+				existingPVC.Status.Phase = api.ClaimBound
+				existingPVC.Status.ModifyVolumeStatus = &api.ModifyVolumeStatus{TargetVolumeAttributesClassName: classGold}
+
+				// updated version references a single class: gold. same as the old pvc.
+				newPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				newPVC.Spec.VolumeAttributesClassName = &classGold
+				newPVC.Status.Phase = api.ClaimBound
+				newPVC.Status.CurrentVolumeAttributesClassName = &classGold
+				return existingPVC, newPVC
+			},
+			expectedActionSet: sets.New[string](),
+			expectedQuotaName: "",
+		},
+		{
+			desc:           "update the desired class of a pvc from gold to silver",
+			existingQuotas: []runtime.Object{resourceQuotaGold, resourceQuotaSilver, resourceQuotaCopper},
+			claims: func() (*api.PersistentVolumeClaim, *api.PersistentVolumeClaim) {
+				// old pvc referenced the gold class
+				existingPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				existingPVC.ResourceVersion = "1"
+				existingPVC.Spec.VolumeAttributesClassName = &classGold
+				existingPVC.Status.Phase = api.ClaimBound
+				existingPVC.Status.CurrentVolumeAttributesClassName = &classGold
+
+				// updated version references two different classes: silver and gold.
+				newPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				newPVC.Spec.VolumeAttributesClassName = &classSilver
+				newPVC.Status.Phase = api.ClaimBound
+				newPVC.Status.CurrentVolumeAttributesClassName = &classGold
+				return existingPVC, newPVC
+			},
+			expectedActionSet: sets.New(
+				strings.Join([]string{"update", "resourcequotas", "status"}, "-"),
+			),
+			expectedQuotaName: resourceQuotaSilver.Name,
+			expectedUsage:     expectedUsage,
+		},
+		{
+			desc:           "update the target class of a pvc to silver",
+			existingQuotas: []runtime.Object{resourceQuotaGold, resourceQuotaSilver, resourceQuotaCopper},
+			subresource:    "status",
+			claims: func() (*api.PersistentVolumeClaim, *api.PersistentVolumeClaim) {
+				// old pvc referenced two different classes: silver and gold.
+				existingPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				existingPVC.ResourceVersion = "1"
+				existingPVC.Spec.VolumeAttributesClassName = &classSilver
+				existingPVC.Status.Phase = api.ClaimBound
+				existingPVC.Status.CurrentVolumeAttributesClassName = &classGold
+
+				// updated version references two different classes: silver and gold. same as the old pvc.
+				newPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				newPVC.Spec.VolumeAttributesClassName = &classSilver
+				newPVC.Status.Phase = api.ClaimBound
+				newPVC.Status.ModifyVolumeStatus = &api.ModifyVolumeStatus{TargetVolumeAttributesClassName: classSilver}
+				newPVC.Status.CurrentVolumeAttributesClassName = &classGold
+				return existingPVC, newPVC
+			},
+			expectedActionSet: sets.New[string](),
+			expectedQuotaName: "",
+		},
+		{
+			desc:           "update the desired class of a pvc from silver to copper",
+			existingQuotas: []runtime.Object{resourceQuotaGold, resourceQuotaSilver, resourceQuotaCopper},
+			claims: func() (*api.PersistentVolumeClaim, *api.PersistentVolumeClaim) {
+				// old pvc referenced two different classes: silver and gold.
+				existingPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				existingPVC.ResourceVersion = "1"
+				existingPVC.Spec.VolumeAttributesClassName = &classSilver
+				existingPVC.Status.Phase = api.ClaimBound
+				existingPVC.Status.ModifyVolumeStatus = &api.ModifyVolumeStatus{TargetVolumeAttributesClassName: classSilver}
+				existingPVC.Status.CurrentVolumeAttributesClassName = &classGold
+
+				// updated version references three different classes: copper, silver and gold.
+				newPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				newPVC.Spec.VolumeAttributesClassName = &classCopper
+				newPVC.Status.Phase = api.ClaimBound
+				newPVC.Status.ModifyVolumeStatus = &api.ModifyVolumeStatus{TargetVolumeAttributesClassName: classSilver}
+				newPVC.Status.CurrentVolumeAttributesClassName = &classGold
+				return existingPVC, newPVC
+			},
+			expectedActionSet: sets.New(
+				strings.Join([]string{"update", "resourcequotas", "status"}, "-"),
+			),
+			expectedQuotaName: resourceQuotaCopper.Name,
+			expectedUsage:     expectedUsage,
+		},
+		{
+			desc: "allow update pvc status when a quota is exceeded",
+			existingQuotas: []runtime.Object{resourceQuotaGold, &corev1.ResourceQuota{
+				ObjectMeta: resourceQuotaSilver.ObjectMeta,
+				Spec: corev1.ResourceQuotaSpec{
+					ScopeSelector: resourceQuotaSilver.Spec.ScopeSelector,
+					Hard: corev1.ResourceList{
+						corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+						corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+					},
+				},
+				Status: corev1.ResourceQuotaStatus{
+					Hard: corev1.ResourceList{
+						corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+						corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+					},
+					Used: corev1.ResourceList{
+						corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+						corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+					},
+				},
+			}},
+			subresource: "status",
+			claims: func() (*api.PersistentVolumeClaim, *api.PersistentVolumeClaim) {
+				// old pvc referenced a single class: gold.
+				existingPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				existingPVC.ResourceVersion = "1"
+				existingPVC.Spec.VolumeAttributesClassName = &classGold
+				existingPVC.Status.Phase = api.ClaimBound
+				existingPVC.Status.CurrentVolumeAttributesClassName = &classGold
+
+				// updated version references two different classes: silver and gold.
+				newPVC := validPersistentVolumeClaim("allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+				newPVC.Spec.VolumeAttributesClassName = &classGold
+				newPVC.Status.Phase = api.ClaimBound
+				newPVC.Status.ModifyVolumeStatus = &api.ModifyVolumeStatus{TargetVolumeAttributesClassName: classGold}
+				newPVC.Status.CurrentVolumeAttributesClassName = &classSilver
+				return existingPVC, newPVC
+			},
+			expectedActionSet: sets.New(
+				strings.Join([]string{"update", "resourcequotas", "status"}, "-"),
+			),
+			expectedQuotaName: resourceQuotaSilver.Name,
+			expectedUsage: corev1.ResourceQuota{
+				Status: corev1.ResourceQuotaStatus{
+					Hard: corev1.ResourceList{
+						corev1.ResourcePersistentVolumeClaims: resource.MustParse("1"),
+						corev1.ResourceRequestsStorage:        resource.MustParse("10Gi"),
+					},
+					Used: corev1.ResourceList{
+						corev1.ResourcePersistentVolumeClaims: resource.MustParse("2"),
+						corev1.ResourceRequestsStorage:        resource.MustParse("11Gi"),
+					},
+				},
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.desc, func(t *testing.T) {
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+
+			kubeClient := fake.NewSimpleClientset(testCase.existingQuotas...)
+			informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+
+			handler, err := createHandler(kubeClient, informerFactory, stopCh)
+			if err != nil {
+				t.Errorf("Error occurred while creating admission plugin: %v", err)
+			}
+
+			for _, obj := range testCase.existingQuotas {
+				err = informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(obj)
+				if err != nil {
+					t.Errorf("Error occurred while adding resource quota to the indexer: %v", err)
+				}
+			}
+
+			existingPVC, newPVC := testCase.claims()
+			err = handler.Validate(context.TODO(), admission.NewAttributesRecord(newPVC, existingPVC, api.Kind("PersistentVolumeClaim").WithVersion("version"), newPVC.Namespace, newPVC.Name, corev1.Resource("persistentvolumeclaims").WithVersion("version"), testCase.subresource, admission.Update, &metav1.CreateOptions{}, false, nil), nil)
+			if err != nil {
+				t.Errorf("Unexpected error: %v", err)
+			}
+
+			if len(testCase.expectedActionSet) == 0 || testCase.expectedQuotaName == "" {
+				decimatedActions := removeListWatch(kubeClient.Actions())
+				if len(decimatedActions) != 0 {
+					t.Errorf("Expected no actions, but got %v", decimatedActions)
+				}
+				return
+			}
+
+			if len(kubeClient.Actions()) == 0 {
+				t.Errorf("Expected a client action")
+			}
+
+			actionSet := sets.New[string]()
+			for _, action := range kubeClient.Actions() {
+				actionSet.Insert(strings.Join([]string{action.GetVerb(), action.GetResource().Resource, action.GetSubresource()}, "-"))
+			}
+
+			if !actionSet.HasAll(sets.List(testCase.expectedActionSet)...) {
+				t.Errorf("Expected actions:\n%v\n but got:\n%v\nDifference:\n%v", testCase.expectedActionSet, actionSet, testCase.expectedActionSet.Difference(actionSet))
+			}
+
+			decimatedActions := removeListWatch(kubeClient.Actions())
+			lastActionIndex := len(decimatedActions) - 1
+			usage := decimatedActions[lastActionIndex].(testcore.UpdateAction).GetObject().(*corev1.ResourceQuota)
+
+			// ensure only the exoected quota was updated
+			if usage.Name != testCase.expectedQuotaName {
+				t.Errorf("Incremented the wrong quota, expected %v, actual %v", testCase.expectedQuotaName, usage.Name)
+			}
+
+			for k, v := range testCase.expectedUsage.Status.Used {
+				actual := usage.Status.Used[k]
+				actualValue := actual.String()
+				expectedValue := v.String()
+				if expectedValue != actualValue {
+					t.Errorf("Usage Used: Key: %v, Expected: %v, Actual: %v", k, expectedValue, actualValue)
+				}
+			}
+		})
 	}
 }
 
@@ -1068,14 +1830,14 @@ func TestAdmitRejectsNegativeUsage(t *testing.T) {
 
 	informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(resourceQuota)
 	// verify quota rejects negative pvc storage requests
-	newPvc := validPersistentVolumeClaim("not-allowed-pvc", getResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("-1Gi")}, api.ResourceList{}))
+	newPvc := validPersistentVolumeClaim("not-allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("-1Gi")}, api.ResourceList{}))
 	err = handler.Validate(context.TODO(), admission.NewAttributesRecord(newPvc, nil, api.Kind("PersistentVolumeClaim").WithVersion("version"), newPvc.Namespace, newPvc.Name, corev1.Resource("persistentvolumeclaims").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil), nil)
 	if err == nil {
 		t.Errorf("Expected an error because the pvc has negative storage usage")
 	}
 
 	// verify quota accepts non-negative pvc storage requests
-	newPvc = validPersistentVolumeClaim("not-allowed-pvc", getResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
+	newPvc = validPersistentVolumeClaim("not-allowed-pvc", getVolumeResourceRequirements(api.ResourceList{api.ResourceStorage: resource.MustParse("1Gi")}, api.ResourceList{}))
 	err = handler.Validate(context.TODO(), admission.NewAttributesRecord(newPvc, nil, api.Kind("PersistentVolumeClaim").WithVersion("version"), newPvc.Namespace, newPvc.Name, corev1.Resource("persistentvolumeclaims").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil), nil)
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
@@ -2105,5 +2867,258 @@ func TestAdmitAllowDecreaseUsageWithoutCoveringQuota(t *testing.T) {
 
 	if err != nil {
 		t.Errorf("Expected no error for decreasing a limited resource without quota, got %v", err)
+	}
+}
+
+func TestAdmitPodStatusExtraNodeAllocatableResources(t *testing.T) {
+	testCases := []struct {
+		name                     string
+		podLevelResourcesEnabled bool
+		oldPod                   *api.Pod
+		newPod                   *api.Pod
+		expectError              string
+		expectQuotaUpdate        bool
+		expectedUsed             corev1.ResourceList
+	}{
+		{
+			name: "admits status update with extraNodeAllocatableResources within quota and charges delta",
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Containers: []api.Container{{
+						Name:      "c1",
+						Resources: getResourceRequirements(getResourceList("100m", "1Gi"), getResourceList("", "")),
+					}},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Containers: []api.Container{{
+						Name:      "c1",
+						Resources: getResourceRequirements(getResourceList("100m", "1Gi"), getResourceList("", "")),
+					}},
+				},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
+						{
+							ContainerName: "",
+							Requests:      api.ResourceList{api.ResourceCPU: resource.MustParse("1"), api.ResourceMemory: resource.MustParse("10Gi")},
+							Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("1"), api.ResourceMemory: resource.MustParse("10Gi")},
+						},
+						{
+							ContainerName: "c1",
+							Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("1"), api.ResourceMemory: resource.MustParse("10Gi")},
+						},
+					},
+				},
+			},
+			expectQuotaUpdate: true,
+			expectedUsed: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("2"),
+				corev1.ResourceMemory: resource.MustParse("60Gi"),
+				corev1.ResourcePods:   resource.MustParse("3"),
+			},
+		},
+		{
+			name: "rejects status update when extraNodeAllocatableResources delta exceeds hard quota",
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Containers: []api.Container{{
+						Name:      "c1",
+						Resources: getResourceRequirements(getResourceList("100m", "1Gi"), getResourceList("", "")),
+					}},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Containers: []api.Container{{
+						Name:      "c1",
+						Resources: getResourceRequirements(getResourceList("100m", "1Gi"), getResourceList("", "")),
+					}},
+				},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
+						{
+							ContainerName: "",
+							Requests:      api.ResourceList{api.ResourceCPU: resource.MustParse("3")},
+							Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("3")},
+						},
+						{
+							ContainerName: "c1",
+							Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("3")},
+						},
+					},
+				},
+			},
+			expectError: "exceeded quota",
+		},
+		{
+			name:                     "pod-level resources covering DRA resource produces zero delta on status update",
+			podLevelResourcesEnabled: true,
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-plr-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("2", "10Gi"),
+					},
+					Containers: []api.Container{{Name: "c1"}},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-plr-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Resources: &api.ResourceRequirements{
+						Requests: getResourceList("2", "10Gi"),
+					},
+					Containers: []api.Container{{Name: "c1"}},
+				},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
+						{
+							ContainerName: "",
+							Requests:      api.ResourceList{api.ResourceCPU: resource.MustParse("1"), api.ResourceMemory: resource.MustParse("5Gi")},
+							Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("1"), api.ResourceMemory: resource.MustParse("5Gi")},
+						},
+						{
+							ContainerName: "c1",
+							Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("1"), api.ResourceMemory: resource.MustParse("5Gi")},
+						},
+					},
+				},
+			},
+			expectQuotaUpdate: false,
+		},
+		{
+			name: "ignores status update when extraNodeAllocatableResources is unchanged",
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Containers: []api.Container{{
+						Name:      "c1",
+						Resources: getResourceRequirements(getResourceList("100m", "1Gi"), getResourceList("", "")),
+					}},
+				},
+				Status: api.PodStatus{
+					Phase: api.PodPending,
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Containers: []api.Container{{
+						Name:      "c1",
+						Resources: getResourceRequirements(getResourceList("100m", "1Gi"), getResourceList("", "")),
+					}},
+				},
+				Status: api.PodStatus{
+					Phase: api.PodRunning,
+				},
+			},
+			expectQuotaUpdate: false,
+		},
+		{
+			// The pod does not specify the cpu and memory requests that the quota requires.
+			name: "admits status update clearing extraNodeAllocatableResources without evaluating quota",
+			oldPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Containers: []api.Container{{Name: "c1"}},
+				},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{
+						{
+							ContainerName: "",
+							Requests:      api.ResourceList{api.ResourceCPU: resource.MustParse("1")},
+							Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("1")},
+						},
+						{
+							ContainerName: "c1",
+							Limits:        api.ResourceList{api.ResourceCPU: resource.MustParse("1")},
+						},
+					},
+				},
+			},
+			newPod: &api.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "dra-pod", Namespace: "test", ResourceVersion: "1"},
+				Spec: api.PodSpec{
+					Containers: []api.Container{{Name: "c1"}},
+				},
+				Status: api.PodStatus{
+					ExtraNodeAllocatableResources: []api.ExtraNodeAllocatableResource{},
+				},
+			},
+			expectQuotaUpdate: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.podLevelResourcesEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.37"))
+			}
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRANodeAllocatableResources, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, tc.podLevelResourcesEnabled)
+
+			resourceQuota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "quota", Namespace: "test", ResourceVersion: "124"},
+				Status: corev1.ResourceQuotaStatus{
+					Hard: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("3"),
+						corev1.ResourceMemory: resource.MustParse("100Gi"),
+						corev1.ResourcePods:   resource.MustParse("5"),
+					},
+					Used: corev1.ResourceList{
+						corev1.ResourceCPU:    resource.MustParse("1"),
+						corev1.ResourceMemory: resource.MustParse("50Gi"),
+						corev1.ResourcePods:   resource.MustParse("3"),
+					},
+				},
+			}
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+
+			kubeClient := fake.NewSimpleClientset(resourceQuota)
+			informerFactory := informers.NewSharedInformerFactory(kubeClient, 0)
+
+			handler, err := createHandler(kubeClient, informerFactory, stopCh)
+			if err != nil {
+				t.Fatalf("Error occurred while creating admission plugin: %v", err)
+			}
+
+			if err := informerFactory.Core().V1().ResourceQuotas().Informer().GetIndexer().Add(resourceQuota); err != nil {
+				t.Fatal(err)
+			}
+			err = handler.Validate(context.TODO(), admission.NewAttributesRecord(tc.newPod, tc.oldPod, api.Kind("Pod").WithVersion("version"), tc.newPod.Namespace, tc.newPod.Name, corev1.Resource("pods").WithVersion("version"), "status", admission.Update, &metav1.UpdateOptions{}, false, nil), nil)
+			if tc.expectError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.expectError) {
+					t.Fatalf("Expected error containing %q, got: %v", tc.expectError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+
+			decimatedActions := removeListWatch(kubeClient.Actions())
+			if !tc.expectQuotaUpdate {
+				if len(decimatedActions) != 0 {
+					t.Fatalf("Expected no quota update actions, got: %v", decimatedActions)
+				}
+				return
+			}
+			if len(decimatedActions) == 0 {
+				t.Fatalf("Expected quota status update action, got none")
+			}
+			usage := decimatedActions[len(decimatedActions)-1].(testcore.UpdateAction).GetObject().(*corev1.ResourceQuota)
+			for k, v := range tc.expectedUsed {
+				actual := usage.Status.Used[k]
+				if actual.String() != v.String() {
+					t.Errorf("Usage Used: Key: %v, Expected: %v, Actual: %v", k, v.String(), actual.String())
+				}
+			}
+		})
 	}
 }

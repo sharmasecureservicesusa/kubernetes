@@ -36,11 +36,9 @@ import (
 	"k8s.io/client-go/kubernetes"
 	nodev1client "k8s.io/client-go/kubernetes/typed/node/v1"
 	nodev1listers "k8s.io/client-go/listers/node/v1"
-	"k8s.io/component-base/featuregate"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	node "k8s.io/kubernetes/pkg/apis/node"
 	apinodev1 "k8s.io/kubernetes/pkg/apis/node/v1"
-	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/util/tolerations"
 )
 
@@ -62,9 +60,6 @@ type RuntimeClass struct {
 	*admission.Handler
 	runtimeClassLister nodev1listers.RuntimeClassLister
 	runtimeClassClient nodev1client.RuntimeClassInterface
-
-	inspectedFeatures  bool
-	podOverheadEnabled bool
 }
 
 var _ admission.MutationInterface = &RuntimeClass{}
@@ -78,12 +73,6 @@ func (r *RuntimeClass) SetExternalKubeClientSet(client kubernetes.Interface) {
 	r.runtimeClassClient = client.NodeV1().RuntimeClasses()
 }
 
-// InspectFeatureGates allows setting bools without taking a dep on a global variable
-func (r *RuntimeClass) InspectFeatureGates(featureGates featuregate.FeatureGate) {
-	r.podOverheadEnabled = featureGates.Enabled(features.PodOverhead)
-	r.inspectedFeatures = true
-}
-
 // SetExternalKubeInformerFactory implements the WantsExternalKubeInformerFactory interface.
 func (r *RuntimeClass) SetExternalKubeInformerFactory(f informers.SharedInformerFactory) {
 	runtimeClassInformer := f.Node().V1().RuntimeClasses()
@@ -93,9 +82,6 @@ func (r *RuntimeClass) SetExternalKubeInformerFactory(f informers.SharedInformer
 
 // ValidateInitialization implements the WantsExternalKubeInformerFactory interface.
 func (r *RuntimeClass) ValidateInitialization() error {
-	if !r.inspectedFeatures {
-		return fmt.Errorf("InspectFeatureGates was not called")
-	}
 	if r.runtimeClassLister == nil {
 		return fmt.Errorf("missing RuntimeClass lister")
 	}
@@ -116,10 +102,8 @@ func (r *RuntimeClass) Admit(ctx context.Context, attributes admission.Attribute
 	if err != nil {
 		return err
 	}
-	if r.podOverheadEnabled {
-		if err := setOverhead(attributes, pod, runtimeClass); err != nil {
-			return err
-		}
+	if err := setOverhead(attributes, pod, runtimeClass); err != nil {
+		return err
 	}
 
 	if err := setScheduling(attributes, pod, runtimeClass); err != nil {
@@ -140,10 +124,8 @@ func (r *RuntimeClass) Validate(ctx context.Context, attributes admission.Attrib
 	if err != nil {
 		return err
 	}
-	if r.podOverheadEnabled {
-		if err := validateOverhead(attributes, pod, runtimeClass); err != nil {
-			return err
-		}
+	if err := validateOverhead(attributes, pod, runtimeClass); err != nil {
+		return err
 	}
 
 	return nil
@@ -163,7 +145,7 @@ func (r *RuntimeClass) prepareObjects(ctx context.Context, attributes admission.
 		return nil, nil, apierrors.NewBadRequest("Resource was marked with kind Pod but was unable to be converted")
 	}
 
-	if pod.Spec.RuntimeClassName == nil {
+	if pod.Spec.RuntimeClassName == nil || len(*pod.Spec.RuntimeClassName) == 0 {
 		return pod, nil, nil
 	}
 
@@ -193,7 +175,7 @@ func setOverhead(a admission.Attributes, pod *api.Pod, runtimeClass *nodev1.Runt
 	}
 
 	// reject pod if Overhead is already set that differs from what is defined in RuntimeClass
-	if pod.Spec.Overhead != nil && !apiequality.Semantic.DeepEqual(nodeOverhead.PodFixed, pod.Spec.Overhead) {
+	if len(pod.Spec.Overhead) > 0 && !apiequality.Semantic.DeepEqual(nodeOverhead.PodFixed, pod.Spec.Overhead) {
 		return admission.NewForbidden(a, fmt.Errorf("pod rejected: Pod's Overhead doesn't match RuntimeClass's defined Overhead"))
 	}
 
@@ -235,7 +217,7 @@ func setScheduling(a admission.Attributes, pod *api.Pod, runtimeClass *nodev1.Ru
 }
 
 func validateOverhead(a admission.Attributes, pod *api.Pod, runtimeClass *nodev1.RuntimeClass) (err error) {
-	if runtimeClass != nil && runtimeClass.Overhead != nil {
+	if runtimeClass != nil && runtimeClass.Overhead != nil && len(runtimeClass.Overhead.PodFixed) > 0 {
 		// If the Overhead set doesn't match what is provided in the RuntimeClass definition, reject the pod
 		nodeOverhead := &node.Overhead{}
 		if err := apinodev1.Convert_v1_Overhead_To_node_Overhead(runtimeClass.Overhead, nodeOverhead, nil); err != nil {
@@ -246,7 +228,7 @@ func validateOverhead(a admission.Attributes, pod *api.Pod, runtimeClass *nodev1
 		}
 	} else {
 		// If RuntimeClass with Overhead is not defined but an Overhead is set for pod, reject the pod
-		if pod.Spec.Overhead != nil {
+		if len(pod.Spec.Overhead) > 0 {
 			return admission.NewForbidden(a, fmt.Errorf("pod rejected: Pod Overhead set without corresponding RuntimeClass defined Overhead"))
 		}
 	}

@@ -17,37 +17,69 @@ limitations under the License.
 // Package app implements a server that runs a set of active
 // components.  This includes replication controllers, service endpoints and
 // nodes.
-//
 package app
 
 import (
-	"net/http"
+	"context"
 
+	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
 	endpointslicecontroller "k8s.io/kubernetes/pkg/controller/endpointslice"
 	endpointslicemirroringcontroller "k8s.io/kubernetes/pkg/controller/endpointslicemirroring"
 )
 
-func startEndpointSliceController(ctx ControllerContext) (http.Handler, bool, error) {
-	go endpointslicecontroller.NewController(
-		ctx.InformerFactory.Core().V1().Pods(),
-		ctx.InformerFactory.Core().V1().Services(),
-		ctx.InformerFactory.Core().V1().Nodes(),
-		ctx.InformerFactory.Discovery().V1().EndpointSlices(),
-		ctx.ComponentConfig.EndpointSliceController.MaxEndpointsPerSlice,
-		ctx.ClientBuilder.ClientOrDie("endpointslice-controller"),
-		ctx.ComponentConfig.EndpointSliceController.EndpointUpdatesBatchPeriod.Duration,
-	).Run(int(ctx.ComponentConfig.EndpointSliceController.ConcurrentServiceEndpointSyncs), ctx.Stop)
-	return nil, true, nil
+func newEndpointSliceControllerDescriptor() *ControllerDescriptor {
+	return &ControllerDescriptor{
+		name:        names.EndpointSliceController,
+		aliases:     []string{"endpointslice"},
+		constructor: newEndpointSliceController,
+	}
 }
 
-func startEndpointSliceMirroringController(ctx ControllerContext) (http.Handler, bool, error) {
-	go endpointslicemirroringcontroller.NewController(
-		ctx.InformerFactory.Core().V1().Endpoints(),
-		ctx.InformerFactory.Discovery().V1().EndpointSlices(),
-		ctx.InformerFactory.Core().V1().Services(),
-		ctx.ComponentConfig.EndpointSliceMirroringController.MirroringMaxEndpointsPerSubset,
-		ctx.ClientBuilder.ClientOrDie("endpointslicemirroring-controller"),
-		ctx.ComponentConfig.EndpointSliceMirroringController.MirroringEndpointUpdatesBatchPeriod.Duration,
-	).Run(int(ctx.ComponentConfig.EndpointSliceMirroringController.MirroringConcurrentServiceEndpointSyncs), ctx.Stop)
-	return nil, true, nil
+func newEndpointSliceController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
+	client, err := controllerContext.NewClient("endpointslice-controller")
+	if err != nil {
+		return nil, err
+	}
+
+	esc := endpointslicecontroller.NewController(
+		ctx,
+		controllerContext.InformerFactory.Core().V1().Pods(),
+		controllerContext.InformerFactory.Core().V1().Services(),
+		controllerContext.InformerFactory.Core().V1().Nodes(),
+		controllerContext.InformerFactory.Discovery().V1().EndpointSlices(),
+		controllerContext.ComponentConfig.EndpointSliceController.MaxEndpointsPerSlice,
+		client,
+		controllerContext.ComponentConfig.EndpointSliceController.EndpointUpdatesBatchPeriod.Duration,
+	)
+	return newControllerLoop(func(ctx context.Context) {
+		esc.Run(ctx, int(controllerContext.ComponentConfig.EndpointSliceController.ConcurrentServiceEndpointSyncs))
+	}, controllerName), nil
+}
+
+func newEndpointSliceMirroringControllerDescriptor() *ControllerDescriptor {
+	return &ControllerDescriptor{
+		name:        names.EndpointSliceMirroringController,
+		aliases:     []string{"endpointslicemirroring"},
+		constructor: newEndpointSliceMirroringController,
+	}
+}
+
+func newEndpointSliceMirroringController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
+	client, err := controllerContext.NewClient("endpointslicemirroring-controller")
+	if err != nil {
+		return nil, err
+	}
+
+	esmc := endpointslicemirroringcontroller.NewController(
+		ctx,
+		controllerContext.InformerFactory.Core().V1().Endpoints(),
+		controllerContext.InformerFactory.Discovery().V1().EndpointSlices(),
+		controllerContext.InformerFactory.Core().V1().Services(),
+		controllerContext.ComponentConfig.EndpointSliceMirroringController.MirroringMaxEndpointsPerSubset,
+		client,
+		controllerContext.ComponentConfig.EndpointSliceMirroringController.MirroringEndpointUpdatesBatchPeriod.Duration,
+	)
+	return newControllerLoop(func(ctx context.Context) {
+		esmc.Run(ctx, int(controllerContext.ComponentConfig.EndpointSliceMirroringController.MirroringConcurrentServiceEndpointSyncs))
+	}, controllerName), nil
 }

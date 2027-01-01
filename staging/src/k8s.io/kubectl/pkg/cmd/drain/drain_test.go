@@ -17,34 +17,41 @@ limitations under the License.
 package drain
 
 import (
+	"bytes"
+	"context"
 	"errors"
-	"io/ioutil"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
-	"k8s.io/cli-runtime/pkg/genericclioptions"
-
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	policyv1beta1 "k8s.io/api/policy/v1beta1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
+	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/cli-runtime/pkg/printers"
+	"k8s.io/cli-runtime/pkg/resource"
+	kubernetesfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest/fake"
+	clienttesting "k8s.io/client-go/testing"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	"k8s.io/kubectl/pkg/drain"
 	"k8s.io/kubectl/pkg/scheme"
-	utilpointer "k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -76,7 +83,7 @@ func TestCordon(t *testing.T) {
 		description string
 		node        *corev1.Node
 		expected    *corev1.Node
-		cmd         func(cmdutil.Factory, genericclioptions.IOStreams) *cobra.Command
+		cmd         func(cmdutil.Factory, genericiooptions.IOStreams) *cobra.Command
 		arg         string
 		expectFatal bool
 	}{
@@ -183,7 +190,7 @@ func TestCordon(t *testing.T) {
 					case m.isFor("PATCH", "/nodes/node2"):
 						fallthrough
 					case m.isFor("PATCH", "/nodes/node"):
-						data, err := ioutil.ReadAll(req.Body)
+						data, err := io.ReadAll(req.Body)
 						if err != nil {
 							t.Fatalf("%s: unexpected error: %v", test.description, err)
 						}
@@ -212,7 +219,7 @@ func TestCordon(t *testing.T) {
 			}
 			tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
 
-			ioStreams, _, _, _ := genericclioptions.NewTestIOStreams()
+			ioStreams, _, _, _ := genericiooptions.NewTestIOStreams()
 			cmd := test.cmd(tf, ioStreams)
 
 			var recovered interface{}
@@ -279,8 +286,8 @@ func TestDrain(t *testing.T) {
 					Kind:               "ReplicationController",
 					Name:               "rc",
 					UID:                "123",
-					BlockOwnerDeletion: utilpointer.BoolPtr(true),
-					Controller:         utilpointer.BoolPtr(true),
+					BlockOwnerDeletion: ptr.To(true),
+					Controller:         ptr.To(true),
 				},
 			},
 		},
@@ -311,8 +318,8 @@ func TestDrain(t *testing.T) {
 					APIVersion:         "apps/v1",
 					Kind:               "DaemonSet",
 					Name:               "ds",
-					BlockOwnerDeletion: utilpointer.BoolPtr(true),
-					Controller:         utilpointer.BoolPtr(true),
+					BlockOwnerDeletion: ptr.To(true),
+					Controller:         ptr.To(true),
 				},
 			},
 		},
@@ -332,8 +339,8 @@ func TestDrain(t *testing.T) {
 					APIVersion:         "apps/v1",
 					Kind:               "DaemonSet",
 					Name:               "ds",
-					BlockOwnerDeletion: utilpointer.BoolPtr(true),
-					Controller:         utilpointer.BoolPtr(true),
+					BlockOwnerDeletion: ptr.To(true),
+					Controller:         ptr.To(true),
 				},
 			},
 		},
@@ -356,8 +363,8 @@ func TestDrain(t *testing.T) {
 					APIVersion:         "apps/v1",
 					Kind:               "DaemonSet",
 					Name:               "ds",
-					BlockOwnerDeletion: utilpointer.BoolPtr(true),
-					Controller:         utilpointer.BoolPtr(true),
+					BlockOwnerDeletion: ptr.To(true),
+					Controller:         ptr.To(true),
 				},
 			},
 		},
@@ -406,8 +413,8 @@ func TestDrain(t *testing.T) {
 					APIVersion:         "v1",
 					Kind:               "Job",
 					Name:               "job",
-					BlockOwnerDeletion: utilpointer.BoolPtr(true),
-					Controller:         utilpointer.BoolPtr(true),
+					BlockOwnerDeletion: ptr.To(true),
+					Controller:         ptr.To(true),
 				},
 			},
 		},
@@ -433,8 +440,8 @@ func TestDrain(t *testing.T) {
 					APIVersion:         "v1",
 					Kind:               "Job",
 					Name:               "job",
-					BlockOwnerDeletion: utilpointer.BoolPtr(true),
-					Controller:         utilpointer.BoolPtr(true),
+					BlockOwnerDeletion: ptr.To(true),
+					Controller:         ptr.To(true),
 				},
 			},
 		},
@@ -475,8 +482,8 @@ func TestDrain(t *testing.T) {
 					APIVersion:         "v1",
 					Kind:               "ReplicaSet",
 					Name:               "rs",
-					BlockOwnerDeletion: utilpointer.BoolPtr(true),
-					Controller:         utilpointer.BoolPtr(true),
+					BlockOwnerDeletion: ptr.To(true),
+					Controller:         ptr.To(true),
 				},
 			},
 		},
@@ -547,16 +554,18 @@ func TestDrain(t *testing.T) {
 		expectWarning              string
 		expectFatal                bool
 		expectDelete               bool
+		expectOutputToContain      string
 	}{
 		{
-			description:  "RC-managed pod",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{rcPod},
-			rcs:          []corev1.ReplicationController{rc},
-			args:         []string{"node"},
-			expectFatal:  false,
-			expectDelete: true,
+			description:           "RC-managed pod",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{rcPod},
+			rcs:                   []corev1.ReplicationController{rc},
+			args:                  []string{"node"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectOutputToContain: "node/node drained",
 		},
 		{
 			description:  "DS-managed pod",
@@ -569,14 +578,15 @@ func TestDrain(t *testing.T) {
 			expectDelete: false,
 		},
 		{
-			description:  "DS-managed terminated pod",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{dsTerminatedPod},
-			rcs:          []corev1.ReplicationController{rc},
-			args:         []string{"node"},
-			expectFatal:  false,
-			expectDelete: true,
+			description:           "DS-managed terminated pod",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{dsTerminatedPod},
+			rcs:                   []corev1.ReplicationController{rc},
+			args:                  []string{"node"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectOutputToContain: "node/node drained",
 		},
 		{
 			description:  "orphaned DS-managed pod",
@@ -589,76 +599,72 @@ func TestDrain(t *testing.T) {
 			expectDelete: false,
 		},
 		{
-			description:   "orphaned DS-managed pod with --force",
-			node:          node,
-			expected:      cordonedNode,
-			pods:          []corev1.Pod{orphanedDsPod},
-			rcs:           []corev1.ReplicationController{},
-			args:          []string{"node", "--force"},
-			expectFatal:   false,
-			expectDelete:  true,
-			expectWarning: "WARNING: deleting Pods not managed by ReplicationController, ReplicaSet, Job, DaemonSet or StatefulSet: default/bar",
+			description:           "orphaned DS-managed pod with --force",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{orphanedDsPod},
+			rcs:                   []corev1.ReplicationController{},
+			args:                  []string{"node", "--force"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectWarning:         "Warning: deleting Pods that declare no controller: default/bar",
+			expectOutputToContain: "node/node drained",
 		},
 		{
-			description:  "DS-managed pod with --ignore-daemonsets",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{dsPod},
-			rcs:          []corev1.ReplicationController{rc},
-			args:         []string{"node", "--ignore-daemonsets"},
-			expectFatal:  false,
-			expectDelete: false,
+			description:           "DS-managed pod with --ignore-daemonsets",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{dsPod},
+			rcs:                   []corev1.ReplicationController{rc},
+			args:                  []string{"node", "--ignore-daemonsets"},
+			expectFatal:           false,
+			expectDelete:          false,
+			expectOutputToContain: "node/node drained",
 		},
 		{
-			description:   "DS-managed pod with emptyDir with --ignore-daemonsets",
-			node:          node,
-			expected:      cordonedNode,
-			pods:          []corev1.Pod{dsPodWithEmptyDir},
-			rcs:           []corev1.ReplicationController{rc},
-			args:          []string{"node", "--ignore-daemonsets"},
-			expectWarning: "WARNING: ignoring DaemonSet-managed Pods: default/bar",
-			expectFatal:   false,
-			expectDelete:  false,
+			description:           "DS-managed pod with emptyDir with --ignore-daemonsets",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{dsPodWithEmptyDir},
+			rcs:                   []corev1.ReplicationController{rc},
+			args:                  []string{"node", "--ignore-daemonsets"},
+			expectWarning:         "Warning: ignoring DaemonSet-managed Pods: default/bar",
+			expectFatal:           false,
+			expectDelete:          false,
+			expectOutputToContain: "node/node drained",
 		},
 		{
-			description:  "Job-managed pod with local storage",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{jobPod},
-			rcs:          []corev1.ReplicationController{rc},
-			args:         []string{"node", "--force", "--delete-emptydir-data=true"},
-			expectFatal:  false,
-			expectDelete: true,
+			description:           "Job-managed pod with local storage",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{jobPod},
+			rcs:                   []corev1.ReplicationController{rc},
+			args:                  []string{"node", "--force", "--delete-emptydir-data=true"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectOutputToContain: "node/node drained",
 		},
 		{
-			description:  "Ensure compatibility for --delete-local-data until fully deprecated",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{jobPod},
-			rcs:          []corev1.ReplicationController{rc},
-			args:         []string{"node", "--force", "--delete-local-data=true"},
-			expectFatal:  false,
-			expectDelete: true,
+			description:           "Job-managed terminated pod",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{terminatedJobPodWithLocalStorage},
+			rcs:                   []corev1.ReplicationController{rc},
+			args:                  []string{"node"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectOutputToContain: "node/node drained",
 		},
 		{
-			description:  "Job-managed terminated pod",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{terminatedJobPodWithLocalStorage},
-			rcs:          []corev1.ReplicationController{rc},
-			args:         []string{"node"},
-			expectFatal:  false,
-			expectDelete: true,
-		},
-		{
-			description:  "RS-managed pod",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{rsPod},
-			replicaSets:  []appsv1.ReplicaSet{rs},
-			args:         []string{"node"},
-			expectFatal:  false,
-			expectDelete: true,
+			description:           "RS-managed pod",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{rsPod},
+			replicaSets:           []appsv1.ReplicaSet{rs},
+			args:                  []string{"node"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectOutputToContain: "node/node drained",
 		},
 		{
 			description:  "naked pod",
@@ -671,14 +677,15 @@ func TestDrain(t *testing.T) {
 			expectDelete: false,
 		},
 		{
-			description:  "naked pod with --force",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{nakedPod},
-			rcs:          []corev1.ReplicationController{},
-			args:         []string{"node", "--force"},
-			expectFatal:  false,
-			expectDelete: true,
+			description:           "naked pod with --force",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{nakedPod},
+			rcs:                   []corev1.ReplicationController{},
+			args:                  []string{"node", "--force"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectOutputToContain: "node/node drained",
 		},
 		{
 			description:  "pod with EmptyDir",
@@ -690,33 +697,36 @@ func TestDrain(t *testing.T) {
 			expectDelete: false,
 		},
 		{
-			description:  "terminated pod with emptyDir",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{emptydirTerminatedPod},
-			rcs:          []corev1.ReplicationController{rc},
-			args:         []string{"node"},
-			expectFatal:  false,
-			expectDelete: true,
+			description:           "terminated pod with emptyDir",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{emptydirTerminatedPod},
+			rcs:                   []corev1.ReplicationController{rc},
+			args:                  []string{"node"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectOutputToContain: "node/node drained",
 		},
 		{
-			description:  "pod with EmptyDir and --delete-emptydir-data",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{emptydirPod},
-			args:         []string{"node", "--force", "--delete-emptydir-data=true"},
-			expectFatal:  false,
-			expectDelete: true,
+			description:           "pod with EmptyDir and --delete-emptydir-data",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{emptydirPod},
+			args:                  []string{"node", "--force", "--delete-emptydir-data=true"},
+			expectFatal:           false,
+			expectDelete:          true,
+			expectOutputToContain: "node/node drained",
 		},
 		{
-			description:  "empty node",
-			node:         node,
-			expected:     cordonedNode,
-			pods:         []corev1.Pod{},
-			rcs:          []corev1.ReplicationController{rc},
-			args:         []string{"node"},
-			expectFatal:  false,
-			expectDelete: false,
+			description:           "empty node",
+			node:                  node,
+			expected:              cordonedNode,
+			pods:                  []corev1.Pod{},
+			rcs:                   []corev1.ReplicationController{rc},
+			args:                  []string{"node"},
+			expectFatal:           false,
+			expectDelete:          false,
+			expectOutputToContain: "node/node drained",
 		},
 		{
 			description:                "fail to list pods",
@@ -767,7 +777,7 @@ func TestDrain(t *testing.T) {
 									{
 										Name: "policy",
 										PreferredVersion: metav1.GroupVersionForDiscovery{
-											GroupVersion: "policy/v1beta1",
+											GroupVersion: "policy/v1",
 										},
 									},
 								},
@@ -780,8 +790,10 @@ func TestDrain(t *testing.T) {
 							if testEviction {
 								resourceList.APIResources = []metav1.APIResource{
 									{
-										Name: drain.EvictionSubresource,
-										Kind: drain.EvictionKind,
+										Name:    drain.EvictionSubresource,
+										Kind:    drain.EvictionKind,
+										Group:   "policy",
+										Version: "v1",
 									},
 								}
 							}
@@ -810,6 +822,7 @@ func TestDrain(t *testing.T) {
 							}
 							getParams := make(url.Values)
 							getParams["fieldSelector"] = []string{"spec.nodeName=node"}
+							getParams["limit"] = []string{"500"}
 							if !reflect.DeepEqual(getParams, values) {
 								t.Fatalf("%s: expected:\n%v\nsaw:\n%v\n", test.description, getParams, values)
 							}
@@ -817,7 +830,7 @@ func TestDrain(t *testing.T) {
 						case m.isFor("GET", "/replicationcontrollers"):
 							return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, &corev1.ReplicationControllerList{Items: test.rcs})}, nil
 						case m.isFor("PATCH", "/nodes/node"):
-							data, err := ioutil.ReadAll(req.Body)
+							data, err := io.ReadAll(req.Body)
 							if err != nil {
 								t.Fatalf("%s: unexpected error: %v", test.description, err)
 							}
@@ -848,7 +861,7 @@ func TestDrain(t *testing.T) {
 							if test.failUponEvictionOrDeletion {
 								return nil, errors.New("request failed")
 							}
-							return &http.Response{StatusCode: http.StatusCreated, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, &policyv1beta1.Eviction{})}, nil
+							return &http.Response{StatusCode: http.StatusCreated, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, &metav1.Status{})}, nil
 						default:
 							t.Fatalf("%s: unexpected request: %v %#v\n%#v", test.description, req.Method, req.URL, req)
 							return nil, nil
@@ -857,7 +870,7 @@ func TestDrain(t *testing.T) {
 				}
 				tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
 
-				ioStreams, _, _, errBuf := genericclioptions.NewTestIOStreams()
+				ioStreams, _, outBuf, errBuf := genericiooptions.NewTestIOStreams()
 				cmd := NewCmdDrain(tf, ioStreams)
 
 				var recovered interface{}
@@ -923,6 +936,13 @@ func TestDrain(t *testing.T) {
 						t.Fatalf("%s: actual warning message did not match expected warning message.\n Expecting:\n%v\n  Got:\n%v", test.description, e, a)
 					}
 				}
+
+				if len(test.expectOutputToContain) > 0 {
+					out := outBuf.String()
+					if !strings.Contains(out, test.expectOutputToContain) {
+						t.Fatalf("%s: expected output to contain: %s\nGot:\n%s", test.description, test.expectOutputToContain, out)
+					}
+				}
 			})
 		}
 	}
@@ -939,4 +959,144 @@ func (m *MyReq) isFor(method string, path string) bool {
 		req.URL.Path == strings.Join([]string{"/api/v1", path}, "") ||
 		req.URL.Path == strings.Join([]string{"/apis/apps/v1", path}, "") ||
 		req.URL.Path == strings.Join([]string{"/apis/batch/v1", path}, ""))
+}
+
+type recordedCondition struct {
+	node  string
+	event drain.NodeConditionEvent
+}
+
+type recordingConditionReporter struct {
+	lock   sync.Mutex
+	events []recordedCondition
+	err    error
+}
+
+func (r *recordingConditionReporter) Report(_ context.Context, nodeName string, event drain.NodeConditionEvent) error {
+	r.lock.Lock()
+	r.events = append(r.events, recordedCondition{node: nodeName, event: event})
+	r.lock.Unlock()
+	return r.err
+}
+
+func (r *recordingConditionReporter) recordedEvents() []recordedCondition {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	return append([]recordedCondition(nil), r.events...)
+}
+
+func TestRunDrainReportsConditionsPerNode(t *testing.T) {
+	reporter := &recordingConditionReporter{}
+	o := newConditionTestOptions(t, reporter, "node-1", "node-2")
+
+	if err := o.RunDrain(context.Background()); err != nil {
+		t.Fatalf("RunDrain() error = %v", err)
+	}
+	want := []recordedCondition{
+		{node: "node-1", event: drain.NodeConditionDrainStarted},
+		{node: "node-1", event: drain.NodeConditionDrainCompleted},
+		{node: "node-2", event: drain.NodeConditionDrainStarted},
+		{node: "node-2", event: drain.NodeConditionDrainCompleted},
+	}
+	assertRecordedConditions(t, reporter.recordedEvents(), want)
+}
+
+func TestRunDrainReportingFailureIsWarningOnly(t *testing.T) {
+	reporter := &recordingConditionReporter{err: errors.New("status denied")}
+	o := newConditionTestOptions(t, reporter, "node")
+	var errOut bytes.Buffer
+	o.ErrOut = &errOut
+	o.drainer.ErrOut = &errOut
+	o.WarningPrinter = printers.NewWarningPrinter(&errOut, printers.WarningPrinterOptions{})
+
+	if err := o.RunDrain(context.Background()); err != nil {
+		t.Fatalf("RunDrain() error = %v", err)
+	}
+	if got := errOut.String(); !bytes.Contains([]byte(got), []byte(`Warning: failed to update drain conditions on node "node": status denied`)) {
+		t.Fatalf("warning output = %q", got)
+	}
+}
+
+func TestRunDrainReportingFailureDoesNotReplaceDrainError(t *testing.T) {
+	reporter := &recordingConditionReporter{err: errors.New("status denied")}
+	o := newConditionTestOptions(t, reporter, "node")
+	o.drainer.Client.(*kubernetesfake.Clientset).PrependReactor("list", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("pods unavailable")
+	})
+
+	err := o.RunDrain(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "pods unavailable") {
+		t.Fatalf("RunDrain() error = %v, want original pod-list error", err)
+	}
+	if strings.Contains(err.Error(), "status denied") {
+		t.Fatalf("RunDrain() error = %v, must not include reporting error", err)
+	}
+	want := []recordedCondition{
+		{node: "node", event: drain.NodeConditionDrainStarted},
+		{node: "node", event: drain.NodeConditionDrainFailed},
+	}
+	assertRecordedConditions(t, reporter.recordedEvents(), want)
+}
+
+func TestRunUncordonReportsConditionForNoOp(t *testing.T) {
+	reporter := &recordingConditionReporter{}
+	o := newConditionTestOptions(t, reporter, "node")
+	node := o.nodeInfos[0].Object.(*corev1.Node)
+	node.Spec.Unschedulable = false
+
+	if err := o.RunCordonOrUncordon(context.Background(), false); err != nil {
+		t.Fatalf("RunCordonOrUncordon() error = %v", err)
+	}
+	want := []recordedCondition{{node: "node", event: drain.NodeConditionUncordoned}}
+	assertRecordedConditions(t, reporter.recordedEvents(), want)
+}
+
+func newConditionTestOptions(t *testing.T, reporter drain.ConditionReporter, nodeNames ...string) *DrainCmdOptions {
+	t.Helper()
+	objects := make([]runtime.Object, 0, len(nodeNames))
+	infos := make([]*resource.Info, 0, len(nodeNames))
+	mapping := &meta.RESTMapping{
+		Resource:         corev1.SchemeGroupVersion.WithResource("nodes"),
+		GroupVersionKind: corev1.SchemeGroupVersion.WithKind("Node"),
+		Scope:            meta.RESTScopeRoot,
+	}
+	for _, name := range nodeNames {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec:       corev1.NodeSpec{Unschedulable: true},
+		}
+		objects = append(objects, node)
+		infos = append(infos, &resource.Info{
+			Name:    name,
+			Object:  node,
+			Mapping: mapping,
+		})
+	}
+	client := kubernetesfake.NewClientset(objects...)
+	streams, _, out, errOut := genericiooptions.NewTestIOStreams()
+	o := &DrainCmdOptions{
+		IOStreams: streams,
+		drainer: &drain.Helper{
+			Client:            client,
+			Ctx:               context.Background(),
+			Out:               out,
+			ErrOut:            errOut,
+			DisableEviction:   true,
+			ConditionReporter: reporter,
+			DryRunStrategy:    cmdutil.DryRunNone,
+		},
+		nodeInfos: infos,
+		ToPrinter: func(operation string) (printers.ResourcePrinterFunc, error) {
+			return func(runtime.Object, io.Writer) error { return nil }, nil
+		},
+		WarningPrinter: printers.NewWarningPrinter(errOut, printers.WarningPrinterOptions{}),
+	}
+	return o
+}
+
+func assertRecordedConditions(t *testing.T, got, want []recordedCondition) {
+	t.Helper()
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("events = %#v, want %#v", got, want)
+	}
 }

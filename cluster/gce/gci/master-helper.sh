@@ -86,8 +86,6 @@ function replicate-master-instance() {
   echo "${master_certs}" > "${KUBE_TEMP}/kube-master-certs.yaml"
   get-metadata "${existing_master_zone}" "${existing_master_name}" cluster-name > "${KUBE_TEMP}/cluster-name.txt"
   get-metadata "${existing_master_zone}" "${existing_master_name}" gci-update-strategy > "${KUBE_TEMP}/gci-update.txt"
-  get-metadata "${existing_master_zone}" "${existing_master_name}" gci-ensure-gke-docker > "${KUBE_TEMP}/gci-ensure-gke-docker.txt"
-  get-metadata "${existing_master_zone}" "${existing_master_name}" gci-docker-version > "${KUBE_TEMP}/gci-docker-version.txt"
   get-metadata "${existing_master_zone}" "${existing_master_name}" cluster-location > "${KUBE_TEMP}/cluster-location.txt"
 
   create-master-instance-internal "${REPLICA_NAME}"
@@ -128,6 +126,12 @@ function create-master-instance-internal() {
     retries=30
     sleep_sec=60
   fi
+  # Set by create-master-in-region: retry every error, since the next zone is the fallback.
+  local retry_all_errors=false
+  if [[ -n "${MASTER_CREATE_ATTEMPTS_PER_ZONE:-}" ]]; then
+    retries="${MASTER_CREATE_ATTEMPTS_PER_ZONE}"
+    retry_all_errors=true
+  fi
 
   local -r master_name="${1}"
   local -r address="${2:-}"
@@ -158,8 +162,6 @@ function create-master-instance-internal() {
   metadata="${metadata},cluster-location=${KUBE_TEMP}/cluster-location.txt"
   metadata="${metadata},cluster-name=${KUBE_TEMP}/cluster-name.txt"
   metadata="${metadata},gci-update-strategy=${KUBE_TEMP}/gci-update.txt"
-  metadata="${metadata},gci-ensure-gke-docker=${KUBE_TEMP}/gci-ensure-gke-docker.txt"
-  metadata="${metadata},gci-docker-version=${KUBE_TEMP}/gci-docker-version.txt"
   metadata="${metadata},kube-master-certs=${KUBE_TEMP}/kube-master-certs.yaml"
   metadata="${metadata},cluster-location=${KUBE_TEMP}/cluster-location.txt"
   metadata="${metadata},kube-master-internal-route=${KUBE_ROOT}/cluster/gce/gci/kube-master-internal-route.sh"
@@ -197,7 +199,10 @@ function create-master-instance-internal() {
       return 0
     else
       echo "${result}" >&2
-      if [[ ! "${result}" =~ "try again later" ]]; then
+      # Retry temporary GCE zone capacity exhaustion as well.
+      if [[ "${retry_all_errors}" != "true" &&
+            ! "${result}" =~ "try again later" &&
+            ! "${result}" =~ "ZONE_RESOURCE_POOL_EXHAUSTED" ]]; then
         echo "Failed to create master instance due to non-retryable error" >&2
         return 1
       fi

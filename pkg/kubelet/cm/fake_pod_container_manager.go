@@ -20,8 +20,9 @@ import (
 	"reflect"
 	"sync"
 
-	"k8s.io/api/core/v1"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 )
 
@@ -29,6 +30,8 @@ type FakePodContainerManager struct {
 	sync.Mutex
 	CalledFunctions []string
 	Cgroups         map[types.UID]CgroupName
+	// PodCgroupConfigs is returned by GetPodCgroupConfig, keyed by resource name.
+	PodCgroupConfigs map[v1.ResourceName]*ResourceConfig
 }
 
 var _ PodContainerManager = &FakePodContainerManager{}
@@ -52,7 +55,7 @@ func (m *FakePodContainerManager) Exists(_ *v1.Pod) bool {
 	return true
 }
 
-func (m *FakePodContainerManager) EnsureExists(_ *v1.Pod) error {
+func (m *FakePodContainerManager) EnsureExists(_ klog.Logger, _ *v1.Pod) error {
 	m.Lock()
 	defer m.Unlock()
 	m.CalledFunctions = append(m.CalledFunctions, "EnsureExists")
@@ -66,7 +69,7 @@ func (m *FakePodContainerManager) GetPodContainerName(_ *v1.Pod) (CgroupName, st
 	return nil, ""
 }
 
-func (m *FakePodContainerManager) Destroy(name CgroupName) error {
+func (m *FakePodContainerManager) Destroy(_ klog.Logger, name CgroupName) error {
 	m.Lock()
 	defer m.Unlock()
 	m.CalledFunctions = append(m.CalledFunctions, "Destroy")
@@ -79,14 +82,14 @@ func (m *FakePodContainerManager) Destroy(name CgroupName) error {
 	return nil
 }
 
-func (m *FakePodContainerManager) ReduceCPULimits(_ CgroupName) error {
+func (m *FakePodContainerManager) ReduceCPULimits(_ klog.Logger, _ CgroupName) error {
 	m.Lock()
 	defer m.Unlock()
 	m.CalledFunctions = append(m.CalledFunctions, "ReduceCPULimits")
 	return nil
 }
 
-func (m *FakePodContainerManager) GetAllPodsFromCgroups() (map[types.UID]CgroupName, error) {
+func (m *FakePodContainerManager) GetAllPodsFromCgroups(_ klog.Logger) (map[types.UID]CgroupName, error) {
 	m.Lock()
 	defer m.Unlock()
 	m.CalledFunctions = append(m.CalledFunctions, "GetAllPodsFromCgroups")
@@ -98,9 +101,30 @@ func (m *FakePodContainerManager) GetAllPodsFromCgroups() (map[types.UID]CgroupN
 	return grp, nil
 }
 
-func (m *FakePodContainerManager) IsPodCgroup(cgroupfs string) (bool, types.UID) {
+func (m *FakePodContainerManager) IsPodCgroup(_ string) (bool, types.UID) {
 	m.Lock()
 	defer m.Unlock()
 	m.CalledFunctions = append(m.CalledFunctions, "IsPodCgroup")
 	return false, types.UID("")
+}
+
+func (cm *FakePodContainerManager) GetPodCgroupMemoryUsage(_ *v1.Pod) (uint64, error) {
+	cm.Lock()
+	defer cm.Unlock()
+	cm.CalledFunctions = append(cm.CalledFunctions, "GetPodCgroupMemoryUsage")
+	return 0, nil
+}
+
+func (cm *FakePodContainerManager) GetPodCgroupConfig(_ *v1.Pod, resource v1.ResourceName) (*ResourceConfig, error) {
+	cm.Lock()
+	defer cm.Unlock()
+	cm.CalledFunctions = append(cm.CalledFunctions, "GetPodCgroupConfig")
+	return cm.PodCgroupConfigs[resource], nil
+}
+
+func (cm *FakePodContainerManager) SetPodCgroupConfig(_ klog.Logger, _ *v1.Pod, _ *ResourceConfig) error {
+	cm.Lock()
+	defer cm.Unlock()
+	cm.CalledFunctions = append(cm.CalledFunctions, "SetPodCgroupConfig")
+	return nil
 }

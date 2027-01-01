@@ -19,27 +19,27 @@ package ingressclass
 import (
 	"context"
 
+	"k8s.io/apiserver/pkg/registry/rest"
+
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apiserver/pkg/storage/names"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	"k8s.io/kubernetes/pkg/apis/networking"
 	"k8s.io/kubernetes/pkg/apis/networking/validation"
-	"k8s.io/kubernetes/pkg/features"
 )
 
 // ingressClassStrategy implements verification logic for IngressClass
 // resources.
 type ingressClassStrategy struct {
-	runtime.ObjectTyper
+	rest.DeclarativeValidation
 	names.NameGenerator
 }
 
 // Strategy is the default logic that applies when creating and updating
 // IngressClass objects.
-var Strategy = ingressClassStrategy{legacyscheme.Scheme, names.SimpleNameGenerator}
+var Strategy = ingressClassStrategy{rest.DeclarativeValidation{Scheme: legacyscheme.Scheme}, names.SimpleNameGenerator}
 
 // NamespaceScoped returns false because IngressClass is a non-namespaced
 // resource.
@@ -51,10 +51,6 @@ func (ingressClassStrategy) NamespaceScoped() bool {
 func (ingressClassStrategy) PrepareForCreate(ctx context.Context, obj runtime.Object) {
 	ingressClass := obj.(*networking.IngressClass)
 	ingressClass.Generation = 1
-
-	if !utilfeature.DefaultFeatureGate.Enabled(features.IngressClassNamespacedParams) {
-		dropIngressClassParametersReferenceScope(ingressClass)
-	}
 }
 
 // PrepareForUpdate clears fields that are not allowed to be set by end users on
@@ -68,10 +64,6 @@ func (ingressClassStrategy) PrepareForUpdate(ctx context.Context, obj, old runti
 	if !apiequality.Semantic.DeepEqual(oldIngressClass.Spec, newIngressClass.Spec) {
 		newIngressClass.Generation = oldIngressClass.Generation + 1
 	}
-
-	if !utilfeature.DefaultFeatureGate.Enabled(features.IngressClassNamespacedParams) && !scopeInUse(oldIngressClass) {
-		dropIngressClassParametersReferenceScope(newIngressClass)
-	}
 }
 
 // Validate validates a new IngressClass.
@@ -80,13 +72,18 @@ func (ingressClassStrategy) Validate(ctx context.Context, obj runtime.Object) fi
 	return validation.ValidateIngressClass(ingressClass)
 }
 
+// WarningsOnCreate returns warnings for the creation of the given object.
+func (ingressClassStrategy) WarningsOnCreate(ctx context.Context, obj runtime.Object) []string {
+	return nil
+}
+
 // Canonicalize normalizes the object after validation.
 func (ingressClassStrategy) Canonicalize(obj runtime.Object) {
 }
 
 // AllowCreateOnUpdate is false for IngressClass; this means POST is needed to
 // create one.
-func (ingressClassStrategy) AllowCreateOnUpdate() bool {
+func (ingressClassStrategy) AllowCreateOnUpdate(ctx context.Context) bool {
 	return false
 }
 
@@ -98,20 +95,13 @@ func (ingressClassStrategy) ValidateUpdate(ctx context.Context, obj, old runtime
 	return validation.ValidateIngressClassUpdate(newIngressClass, oldIngressClass)
 }
 
+// WarningsOnUpdate returns warnings for the given update.
+func (ingressClassStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
+	return nil
+}
+
 // AllowUnconditionalUpdate is the default update policy for IngressClass
 // objects.
-func (ingressClassStrategy) AllowUnconditionalUpdate() bool {
+func (ingressClassStrategy) AllowUnconditionalUpdate(ctx context.Context) bool {
 	return true
-}
-
-func scopeInUse(ingressClass *networking.IngressClass) bool {
-	return ingressClass.Spec.Parameters != nil && ingressClass.Spec.Parameters.Scope != nil
-}
-
-// Drops Scope and Namespace field from IngressClass's parameters.
-func dropIngressClassParametersReferenceScope(ingressClass *networking.IngressClass) {
-	if ingressClass.Spec.Parameters != nil {
-		ingressClass.Spec.Parameters.Scope = nil
-		ingressClass.Spec.Parameters.Namespace = nil
-	}
 }

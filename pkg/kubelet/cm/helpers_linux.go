@@ -18,24 +18,145 @@ package cm
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
-	"io/ioutil"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
+	"sync"
 
-	libcontainercgroups "github.com/opencontainers/runc/libcontainer/cgroups"
-
-	"k8s.io/api/core/v1"
+	libcontainercgroups "github.com/opencontainers/cgroups"
+	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/kubernetes/pkg/api/v1/resource"
+	resourcehelper "k8s.io/component-helpers/resource"
+	"k8s.io/klog/v2"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
+	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/cm/util"
+	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 )
+
+// CheckSwapControllerAvailability reports whether the swap cgroup controller is available on the host.
+func CheckSwapControllerAvailability(ctx context.Context, isCgroup2 bool) bool {
+	return checkSwapControllerAvailability(ctx, isCgroup2, util.CgroupRoot, "/proc/self/cgroup")
+}
+
+func checkSwapControllerAvailability(ctx context.Context, isCgroup2 bool, cgroupRoot, procCgroupPath string) bool {
+	// See https://github.com/containerd/containerd/pull/7838/
+	logger := klog.FromContext(ctx)
+	p := filepath.Join(cgroupRoot, "memory", "memory.memsw.limit_in_bytes")
+	if isCgroup2 {
+		// memory.swap.max does not exist in the cgroup root, so check /sys/fs/cgroup/<SELF>/memory.swap.max.
+		cgroupsMap, err := libcontainercgroups.ParseCgroupFile(procCgroupPath)
+		if err != nil {
+			logger.V(5).Info("Failed to detect the availability of the swap controller, assuming not available", "err", fmt.Errorf("failed to parse %s: %w", procCgroupPath, err))
+			return false
+		}
+		p = filepath.Join(cgroupRoot, cgroupsMap[""], Cgroup2MaxSwapFilename)
+	}
+	if _, err := os.Stat(p); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.V(5).Info("Failed to detect the availability of the swap controller, assuming not available", "err", err)
+		}
+		return false
+	}
+	return true
+}
+
+// CalcSwapForBurstablePods calculates the proportional swap limit per KEP-2400:
+// (memoryRequest / nodeTotalMemory) * totalPodsSwapAvailable.
+func CalcSwapForBurstablePods(memoryRequest, nodeTotalMemory, totalPodsSwapAvailable int64) (int64, error) {
+	if nodeTotalMemory <= 0 {
+		return 0, fmt.Errorf("total node memory is 0")
+	}
+	if memoryRequest > nodeTotalMemory {
+		return 0, fmt.Errorf("memory request %d is larger than total node memory %d", memoryRequest, nodeTotalMemory)
+	}
+
+	memoryProportion := float64(memoryRequest) / float64(nodeTotalMemory)
+	swapAllocation := memoryProportion * float64(totalPodsSwapAvailable)
+	return int64(swapAllocation), nil
+}
+
+// ApplyPodLevelSwapConfig sets memory.swap.max on the pod cgroup when PodLevelResources
+// is enabled and pod-level resources are set on cgroup v2 with the swap controller available.
+// This is only invoked from EnsureExists when creating a new pod cgroup; existing pod cgroups
+// do not have memory.swap.max recomputed.
+// Container-only pods leave pod cgroup memory.swap.max untouched ("max") per KEP-2400.
+// Skipping when the swap controller is absent avoids libcontainer Unified write failures on swapless kernels.
+func ApplyPodLevelSwapConfig(logger klog.Logger, pod *v1.Pod, rc *ResourceConfig, memorySwapBehavior kubetypes.SwapBehavior, nodeTotalMemory, totalPodsSwapAvailable int64, isCgroup2, swapControllerAvailable bool) {
+	if rc == nil || pod == nil || !isCgroup2 || !swapControllerAvailable ||
+		!utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) ||
+		!resourcehelper.IsPodLevelResourcesSet(pod) {
+		return
+	}
+
+	swapValue := "0"
+	if memorySwapBehavior == kubetypes.LimitedSwap {
+		if eligible, podMemoryRequest := IsPodEligibleForSwap(pod); eligible {
+			swapLimit, err := CalcSwapForBurstablePods(podMemoryRequest, nodeTotalMemory, totalPodsSwapAvailable)
+			if err != nil {
+				logger.Error(err, "Cannot calculate pod swap allocation amount; disallowing swap", "pod", klog.KObj(pod))
+			} else {
+				swapValue = strconv.FormatInt(swapLimit, 10)
+			}
+		}
+	}
+
+	if rc.Unified == nil {
+		rc.Unified = map[string]string{}
+	}
+	rc.Unified[Cgroup2MaxSwapFilename] = swapValue
+}
+
+// ApplyPodLevelMemoryHigh sets memory.high on the pod cgroup using the KEP-2570 formula.
+// Applies when PodLevelResources is enabled and the pod has memory limits declared
+// (either pod-level or all containers). Skips Guaranteed-like pods where request == limit.
+func ApplyPodLevelMemoryHigh(pod *v1.Pod, rc *ResourceConfig, throttlingFactor float64) {
+	podLevelResourcesEnabled := utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources)
+	if !podLevelResourcesEnabled || !resourcehelper.IsPodLevelResourcesSet(pod) {
+		return
+	}
+	opts := resourcehelper.PodResourcesOptions{
+		UseExtraNodeAllocatableResources: utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRANodeAllocatableResources),
+	}
+	reqs := resourcehelper.PodRequests(pod, opts)
+	limits := resourcehelper.PodLimits(pod, opts)
+	memoryRequest := int64(0)
+	memoryLimit := int64(0)
+	if req, found := reqs[v1.ResourceMemory]; found {
+		memoryRequest = req.Value()
+	}
+	if lim, found := limits[v1.ResourceMemory]; found {
+		memoryLimit = lim.Value()
+	}
+	if val := memoryHighForPod(memoryRequest, memoryLimit, throttlingFactor); val != "" {
+		if rc.Unified == nil {
+			rc.Unified = map[string]string{}
+		}
+		rc.Unified[Cgroup2MemoryHigh] = val
+	}
+}
+
+func memoryHighForPod(memoryRequest, memoryLimit int64, throttlingFactor float64) string {
+	if (memoryRequest == memoryLimit && memoryRequest != 0) || memoryLimit == 0 {
+		return ""
+	}
+	pageSize := int64(os.Getpagesize())
+	memoryHigh := int64(math.Floor(
+		float64(memoryRequest)+
+			(float64(memoryLimit)-float64(memoryRequest))*throttlingFactor)/float64(pageSize)) * pageSize
+	if memoryHigh > 0 && memoryHigh > memoryRequest {
+		return strconv.FormatInt(memoryHigh, 10)
+	}
+	return ""
+}
 
 const (
 	// These limits are defined in the kernel:
@@ -46,12 +167,20 @@ const (
 	SharesPerCPU  = 1024
 	MilliCPUToCPU = 1000
 
-	// 100000 is equivalent to 100ms
-	QuotaPeriod    = 100000
+	// 100000 microseconds is equivalent to 100ms
+	QuotaPeriod = 100000
+	// 1000 microseconds is equivalent to 1ms
+	// defined here:
+	// https://github.com/torvalds/linux/blob/cac03ac368fabff0122853de2422d4e17a32de08/kernel/sched/core.c#L10546
 	MinQuotaPeriod = 1000
+
+	// From the inverse of the conversion in MilliCPUToQuota:
+	// MinQuotaPeriod * MilliCPUToCPU / QuotaPeriod
+	MinMilliCPULimit = 10
 )
 
 // MilliCPUToQuota converts milliCPU to CFS quota and period values.
+// Input parameters and resulting value is number of microseconds.
 func MilliCPUToQuota(milliCPU int64, period int64) (quota int64) {
 	// CFS quota is measured in two values:
 	//  - cfs_period_us=100ms (the amount of time to measure usage across given by period)
@@ -115,9 +244,27 @@ func HugePageLimits(resourceList v1.ResourceList) map[int64]int64 {
 }
 
 // ResourceConfigForPod takes the input pod and outputs the cgroup resource config.
-func ResourceConfigForPod(pod *v1.Pod, enforceCPULimits bool, cpuPeriod uint64) *ResourceConfig {
+func ResourceConfigForPod(allocatedPod *v1.Pod, enforceCPULimits bool, cpuPeriod uint64, enforceMemoryQoS bool, memoryReservationPolicy kubeletconfig.MemoryReservationPolicy) *ResourceConfig {
+	podLevelResourcesEnabled := utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources)
+	draNodeAllocatableEnabled := utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DRANodeAllocatableResources)
 	// sum requests and limits.
-	reqs, limits := resource.PodRequestsAndLimits(pod)
+	reqs := resourcehelper.PodRequests(allocatedPod, resourcehelper.PodResourcesOptions{
+		// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
+		SkipPodLevelResources:            !podLevelResourcesEnabled,
+		UseStatusResources:               false,
+		UseExtraNodeAllocatableResources: draNodeAllocatableEnabled,
+	})
+	// PodLimits() omits a cpu or memory limit that is not declared by every container (or
+	// at the pod level), so presence in the map below doubles as the "limits declared"
+	// signal.
+	limits := resourcehelper.PodLimits(allocatedPod, resourcehelper.PodResourcesOptions{
+		// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
+		SkipPodLevelResources:            !podLevelResourcesEnabled,
+		UseExtraNodeAllocatableResources: draNodeAllocatableEnabled,
+	})
+
+	// map hugepage pagesize (bytes) to limits (bytes)
+	hugePageLimits := HugePageLimits(reqs)
 
 	cpuRequests := int64(0)
 	cpuLimits := int64(0)
@@ -136,59 +283,79 @@ func ResourceConfigForPod(pod *v1.Pod, enforceCPULimits bool, cpuPeriod uint64) 
 	cpuShares := MilliCPUToShares(cpuRequests)
 	cpuQuota := MilliCPUToQuota(cpuLimits, int64(cpuPeriod))
 
-	// track if limits were applied for each resource.
-	memoryLimitsDeclared := true
-	cpuLimitsDeclared := true
-	// map hugepage pagesize (bytes) to limits (bytes)
-	hugePageLimits := map[int64]int64{}
-	for _, container := range pod.Spec.Containers {
-		if container.Resources.Limits.Cpu().IsZero() {
-			cpuLimitsDeclared = false
-		}
-		if container.Resources.Limits.Memory().IsZero() {
-			memoryLimitsDeclared = false
-		}
-		containerHugePageLimits := HugePageLimits(container.Resources.Requests)
-		for k, v := range containerHugePageLimits {
-			if value, exists := hugePageLimits[k]; exists {
-				hugePageLimits[k] = value + v
-			} else {
-				hugePageLimits[k] = v
-			}
-		}
-	}
-
 	// quota is not capped when cfs quota is disabled
 	if !enforceCPULimits {
 		cpuQuota = int64(-1)
 	}
 
 	// determine the qos class
-	qosClass := v1qos.GetPodQOS(pod)
+	qosClass := v1qos.GetPodQOS(allocatedPod)
 
 	// build the result
 	result := &ResourceConfig{}
 	if qosClass == v1.PodQOSGuaranteed {
-		result.CpuShares = &cpuShares
-		result.CpuQuota = &cpuQuota
-		result.CpuPeriod = &cpuPeriod
+		result.CPUShares = &cpuShares
+		result.CPUQuota = &cpuQuota
+		result.CPUPeriod = &cpuPeriod
 		result.Memory = &memoryLimits
 	} else if qosClass == v1.PodQOSBurstable {
-		result.CpuShares = &cpuShares
-		if cpuLimitsDeclared {
-			result.CpuQuota = &cpuQuota
-			result.CpuPeriod = &cpuPeriod
+		result.CPUShares = &cpuShares
+		if cpuLimits != 0 {
+			result.CPUQuota = &cpuQuota
+			result.CPUPeriod = &cpuPeriod
 		}
-		if memoryLimitsDeclared {
+		if memoryLimits != 0 {
 			result.Memory = &memoryLimits
 		}
 	} else {
 		shares := uint64(MinShares)
-		result.CpuShares = &shares
+		result.CPUShares = &shares
 	}
 	result.HugePageLimit = hugePageLimits
+
+	if enforceMemoryQoS && memoryReservationPolicy.EnforcesMemoryProtection() {
+		memoryRequest := int64(0)
+		if request, found := reqs[v1.ResourceMemory]; found {
+			memoryRequest = request.Value()
+		}
+		// RuntimeClass overhead or DRA allocations can make requests positive even for BestEffort pods.
+		// Preserve the existing TieredReservation behavior for compatibility.
+		if memoryRequest > 0 && (qosClass != v1.PodQOSBestEffort ||
+			memoryReservationPolicy == kubeletconfig.TieredReservationMemoryReservationPolicy) {
+			// TieredReservation uses memory.min for Guaranteed pods and memory.low for Burstable pods.
+			cgroupKey := Cgroup2MemoryLow
+			switch memoryReservationPolicy {
+			case kubeletconfig.HardMemoryReservationPolicy:
+				cgroupKey = Cgroup2MemoryMin
+			case kubeletconfig.TieredReservationMemoryReservationPolicy:
+				if qosClass == v1.PodQOSGuaranteed {
+					cgroupKey = Cgroup2MemoryMin
+				}
+			}
+			result.Unified = map[string]string{
+				cgroupKey: strconv.FormatInt(memoryRequest, 10),
+			}
+		}
+	}
+
+	// KEP-5359: an explicit pod-level swap limit is a pod cgroup ceiling
+	// (memory.swap.max). Containers without their own limits.swap inherit it
+	// (see effectiveSwapLimit in kuberuntime). Without a pod-level limit the pod
+	// cgroup gets the node mode's value, if any (see applyPodLevelSwapConfig).
+	if podLevelResourcesEnabled && utilfeature.DefaultFeatureGate.Enabled(kubefeatures.WorkloadControlledSwap) {
+		if swapLimit, ok := PodSwapLimit(allocatedPod); ok {
+			SetSwapLimit(result, &swapLimit)
+		}
+	}
+
 	return result
 }
+
+// isSwapControllerAvailable caches the host check for code that has no
+// container manager to ask (see cgroupCommon.toResources).
+var isSwapControllerAvailable = sync.OnceValue(func() bool {
+	return CheckSwapControllerAvailability(context.Background(), libcontainercgroups.IsCgroup2UnifiedMode())
+})
 
 // getCgroupSubsystemsV1 returns information about the mounted cgroup v1 subsystems
 func getCgroupSubsystemsV1() (*CgroupSubsystems, error) {
@@ -222,13 +389,12 @@ func getCgroupSubsystemsV1() (*CgroupSubsystems, error) {
 
 // getCgroupSubsystemsV2 returns information about the enabled cgroup v2 subsystems
 func getCgroupSubsystemsV2() (*CgroupSubsystems, error) {
-	content, err := ioutil.ReadFile(filepath.Join(util.CgroupRoot, "cgroup.controllers"))
+	controllers, err := libcontainercgroups.GetAllSubsystems()
 	if err != nil {
 		return nil, err
 	}
 
 	mounts := []libcontainercgroups.Mount{}
-	controllers := strings.Fields(string(content))
 	mountPoints := make(map[string]string, len(controllers))
 	for _, controller := range controllers {
 		mountPoints[controller] = util.CgroupRoot
@@ -295,16 +461,16 @@ func NodeAllocatableRoot(cgroupRoot string, cgroupsPerQOS bool, cgroupDriver str
 	if cgroupsPerQOS {
 		nodeAllocatableRoot = NewCgroupName(nodeAllocatableRoot, defaultNodeAllocatableCgroupName)
 	}
-	if libcontainerCgroupManagerType(cgroupDriver) == libcontainerSystemd {
+	if cgroupDriver == "systemd" {
 		return nodeAllocatableRoot.ToSystemd()
 	}
 	return nodeAllocatableRoot.ToCgroupfs()
 }
 
 // GetKubeletContainer returns the cgroup the kubelet will use
-func GetKubeletContainer(kubeletCgroups string) (string, error) {
+func GetKubeletContainer(logger klog.Logger, kubeletCgroups string) (string, error) {
 	if kubeletCgroups == "" {
-		cont, err := getContainer(os.Getpid())
+		cont, err := getContainer(logger, os.Getpid())
 		if err != nil {
 			return "", err
 		}
@@ -313,14 +479,64 @@ func GetKubeletContainer(kubeletCgroups string) (string, error) {
 	return kubeletCgroups, nil
 }
 
-// GetRuntimeContainer returns the cgroup used by the container runtime
-func GetRuntimeContainer(containerRuntime, runtimeCgroups string) (string, error) {
-	if containerRuntime == "docker" {
-		cont, err := getContainerNameForProcess(dockerProcessName, dockerPidFile)
-		if err != nil {
-			return "", fmt.Errorf("failed to get container name for docker process: %v", err)
+func CPURequestsFromConfig(podConfig *ResourceConfig) *resource.Quantity {
+	var cpuRequest *resource.Quantity
+	if podConfig != nil && *podConfig.CPUShares > 0 {
+		milliCPU := SharesToMilliCPU(int64(*podConfig.CPUShares))
+		if milliCPU > 0 {
+			cpuRequest = resource.NewMilliQuantity(milliCPU, resource.DecimalSI)
 		}
-		return cont, nil
 	}
-	return runtimeCgroups, nil
+
+	return cpuRequest
+}
+
+// CPUSharesEqualAfterV2RoundTrip reports whether readbackShares equals the result of
+// round-tripping allocatedShares through the cgroup v2 conversion path
+// (cpu.shares -> cpu.weight -> cpu.shares).
+//
+// On cgroup v2, cpu.weight has coarse granularity, so writing shares and reading
+// them back can be lossy. Callers can use this to treat the lossy readback as
+// equivalent to the originally allocated shares.
+func CPUSharesEqualAfterV2RoundTrip(allocatedShares, readbackShares uint64) bool {
+	return cpuWeightToCPUShares(getCPUWeight(&allocatedShares)) == readbackShares
+}
+
+func CPULimitsFromConfig(podConfig *ResourceConfig) *resource.Quantity {
+	var cpuLimit *resource.Quantity
+
+	if podConfig != nil && *podConfig.CPUPeriod > 0 {
+		milliCPU := QuotaToMilliCPU(*podConfig.CPUQuota, int64(*podConfig.CPUPeriod))
+		if milliCPU > 0 {
+			cpuLimit = resource.NewMilliQuantity(milliCPU, resource.DecimalSI)
+		}
+	}
+
+	return cpuLimit
+}
+
+func MemoryLimitsFromConfig(podConfig *ResourceConfig) *resource.Quantity {
+	var memLimit *resource.Quantity
+
+	if podConfig != nil && *podConfig.Memory > int64(0) {
+		memLimit = resource.NewQuantity(*podConfig.Memory, resource.BinarySI)
+	}
+	return memLimit
+}
+
+// SharesToMilliCPU converts CpuShares (cpu.shares) to milli-CPU value
+func SharesToMilliCPU(shares int64) int64 {
+	milliCPU := int64(0)
+	if shares >= int64(MinShares) {
+		milliCPU = int64(math.Ceil(float64(shares*MilliCPUToCPU) / float64(SharesPerCPU)))
+	}
+	return milliCPU
+}
+
+// QuotaToMilliCPU converts cpu.cfs_quota_us and cpu.cfs_period_us to milli-CPU value
+func QuotaToMilliCPU(quota int64, period int64) int64 {
+	if quota == -1 {
+		return int64(0)
+	}
+	return (quota * MilliCPUToCPU) / period
 }

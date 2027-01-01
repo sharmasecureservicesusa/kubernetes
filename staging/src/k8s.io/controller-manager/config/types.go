@@ -38,6 +38,13 @@ type GenericControllerManagerConfiguration struct {
 	ControllerStartInterval metav1.Duration
 	// leaderElection defines the configuration of leader election client.
 	LeaderElection componentbaseconfig.LeaderElectionConfiguration
+	// LeaderElectionRecoveryDeadline limits how long a leader keeps trying to
+	// renew its lease after LeaderElection.RenewDeadline has expired without a
+	// successful renewal, before it gives up and exits. The deadline starts
+	// when the renew deadline expires. The zero value, which is the default,
+	// means no limit. Any other value must be at least one second. Requires
+	// the LeaderElectionRecovery feature gate.
+	LeaderElectionRecoveryDeadline metav1.Duration
 	// Controllers is the list of controllers to enable or disable
 	// '*' means "all enabled by default controllers"
 	// 'foo' means "enable 'foo'"
@@ -77,5 +84,6 @@ type ControllerLeaderConfiguration struct {
 
 	// Component is the name of the component in which the controller should be running.
 	// E.g. kube-controller-manager, cloud-controller-manager, etc
+	// Or '*' meaning the controller can be run under any component that participates in the migration
 	Component string
 }

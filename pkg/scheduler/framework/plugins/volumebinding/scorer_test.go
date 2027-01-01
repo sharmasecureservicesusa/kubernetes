@@ -19,9 +19,8 @@ package volumebinding
 import (
 	"testing"
 
-	"k8s.io/kubernetes/pkg/controller/volume/scheduling"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/helper"
 )
 
@@ -35,7 +34,7 @@ func TestScore(t *testing.T) {
 	for _, point := range defaultShapePoint {
 		defaultShape = append(defaultShape, helper.FunctionShapePoint{
 			Utilization: int64(point.Utilization),
-			Score:       int64(point.Score) * (framework.MaxNodeScore / config.MaxCustomPriorityScore),
+			Score:       int64(point.Score) * (fwk.MaxNodeScore / config.MaxCustomPriorityScore),
 		})
 	}
 	type scoreCase struct {
@@ -53,25 +52,25 @@ func TestScore(t *testing.T) {
 			cases: []scoreCase{
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 0,
 							Capacity:  100,
 						},
 					},
-					0,
+					100,
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
 					},
-					30,
+					70,
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 50,
 							Capacity:  100,
 						},
@@ -80,12 +79,12 @@ func TestScore(t *testing.T) {
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 100,
 							Capacity:  100,
 						},
 					},
-					100,
+					0,
 				},
 			},
 		},
@@ -95,63 +94,63 @@ func TestScore(t *testing.T) {
 			cases: []scoreCase{
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 0,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 0,
 							Capacity:  100,
 						},
 					},
-					0,
+					100,
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 0,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
 					},
-					15,
+					85,
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
 					},
-					30,
+					70,
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 60,
 							Capacity:  100,
 						},
 					},
-					45,
+					55,
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 50,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 50,
 							Capacity:  100,
 						},
@@ -160,29 +159,29 @@ func TestScore(t *testing.T) {
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 50,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 100,
 							Capacity:  100,
 						},
 					},
-					75,
+					25,
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 100,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 100,
 							Capacity:  100,
 						},
 					},
-					100,
+					0,
 				},
 			},
 		},
@@ -205,11 +204,11 @@ func TestScore(t *testing.T) {
 			cases: []scoreCase{
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 0,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 0,
 							Capacity:  100,
 						},
@@ -218,11 +217,11 @@ func TestScore(t *testing.T) {
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 0,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
@@ -231,11 +230,11 @@ func TestScore(t *testing.T) {
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
@@ -244,11 +243,11 @@ func TestScore(t *testing.T) {
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 30,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 60,
 							Capacity:  100,
 						},
@@ -257,11 +256,11 @@ func TestScore(t *testing.T) {
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 50,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 100,
 							Capacity:  100,
 						},
@@ -270,11 +269,11 @@ func TestScore(t *testing.T) {
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 90,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 90,
 							Capacity:  100,
 						},
@@ -283,11 +282,11 @@ func TestScore(t *testing.T) {
 				},
 				{
 					classResourceMap{
-						classHDD: &scheduling.StorageResource{
+						classHDD: &StorageResource{
 							Requested: 100,
 							Capacity:  100,
 						},
-						classSSD: &scheduling.StorageResource{
+						classSSD: &StorageResource{
 							Requested: 100,
 							Capacity:  100,
 						},

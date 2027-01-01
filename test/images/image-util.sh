@@ -21,28 +21,29 @@ set -o pipefail
 TASK=${1}
 WHAT=${2}
 
-# docker buildx command is still experimental as of Docker 19.03.0
-export DOCKER_CLI_EXPERIMENTAL="enabled"
-
-# Connecting to a Remote Docker requires certificates for authentication, which can be found
-# at this path. By default, they can be found in the ${HOME} folder. We're expecting to find
-# here ".docker-${os_version}" folders which contains the necessary certificates.
-DOCKER_CERT_BASE_PATH="${DOCKER_CERT_BASE_PATH:-${HOME}}"
-
 KUBE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 source "${KUBE_ROOT}/hack/lib/logging.sh"
 source "${KUBE_ROOT}/hack/lib/util.sh"
+declare -a DEFAULT_IMAGE_PLATFORMS=("linux/amd64" "linux/arm64" "linux/ppc64le" "linux/s390x")
 
-# Mapping of go ARCH to actual architectures shipped part of multiarch/qemu-user-static project
-declare -A QEMUARCHS=( ["amd64"]="x86_64" ["arm"]="arm" ["arm64"]="aarch64" ["ppc64le"]="ppc64le" ["s390x"]="s390x" )
+# defaults for invoking a single image's Makefile directly
+: "${GOLANG_VERSION:=$(<"${KUBE_ROOT}/.go-version")}"
+: "${GOLANG_IMAGE:=golang:latest}"
 
-windows_os_versions=(1809 1903 1909 2004 20H2)
+# GOTOOLCHAIN, not GOLANG_IMAGE, selects the go version we build with
+GOTOOLCHAIN="go${GOLANG_VERSION}"
+
+# NOTE(claudiub): In the test image build jobs, this script is not being run in a git repository,
+# which would cause git log to fail. Instead, we can use the GIT_COMMIT_ID set in cloudbuild.yaml.
+GIT_COMMIT_ID=$(git log -1 --format=%h || echo "${GIT_COMMIT_ID}")
+windows_os_versions=(1809 ltsc2022 ltsc2025)
 declare -A WINDOWS_OS_VERSIONS_MAP
 
 initWindowsOsVersions() {
   for os_version in "${windows_os_versions[@]}"; do
     img_base="mcr.microsoft.com/windows/nanoserver:${os_version}"
-    full_version=$(docker manifest inspect "${img_base}" | grep "os.version" | head -n 1 | awk '{print $2}') || true
+    # we use awk to also trim the quotes around the OS version string.
+    full_version=$(docker manifest inspect "${img_base}" | grep "os.version" | head -n 1 | awk -F\" '{print $4}') || true
     WINDOWS_OS_VERSIONS_MAP["${os_version}"]="${full_version}"
   done
 }
@@ -91,13 +92,12 @@ build() {
   local image=${1}
   local img_folder=${1}
   local output_type=${2}
-  docker_version_check
+  local -a os_archs=()
 
   if [[ -f "${img_folder}/BASEIMAGE" ]]; then
-    os_archs=$(listOsArchs "$image")
+    kube::util::read-array os_archs < <(listOsArchs "$image")
   else
-    # prepend linux/ to the QEMUARCHS items.
-    os_archs=$(printf 'linux/%s\n' "${!QEMUARCHS[@]}")
+    os_archs=("${DEFAULT_IMAGE_PLATFORMS[@]}")
   fi
 
   # image tag
@@ -110,8 +110,9 @@ build() {
   fi
 
   kube::util::ensure-gnu-sed
+  kube::util::ensure-docker-buildx
 
-  for os_arch in ${os_archs}; do
+  for os_arch in "${os_archs[@]}"; do
     splitOsArch "${image}" "${os_arch}"
     if [[ "${os_name}" == "windows" && "${output_type}" == "docker" ]]; then
       echo "Cannot build the image '${image}' for ${os_arch}. Built Windows container images need to be pushed to a registry."
@@ -145,69 +146,48 @@ build() {
     base_image=""
     if [[ -f BASEIMAGE ]]; then
       base_image=$(getBaseImage "${os_arch}" | "${SED}" "s|REGISTRY|${REGISTRY}|g")
-      "${SED}" -i "s|BASEARCH|${arch}|g" $dockerfile_name
-    fi
-
-    # Only the cross-build on x86 is guaranteed by far, other arches like aarch64 doesn't support cross-build
-    # thus, there is no need to tackle a disability feature on those platforms, and also help to prevent from
-    # ending up a wrong image tag on non-amd64 platforms.
-    build_arch=$(uname -m)
-    if [[ ${build_arch} = 'x86_64' ]]; then
-        # copy the qemu-*-static binary to docker image to build the multi architecture image on x86 platform
-        if grep -q 'CROSS_BUILD_' Dockerfile; then
-          if [[ "${arch}" = 'amd64' ]]; then
-            "${SED}" -i '/CROSS_BUILD_/d' Dockerfile
-          else
-            "${SED}" -i "s|QEMUARCH|${QEMUARCHS[$arch]}|g" Dockerfile
-            # Register qemu-*-static for all supported processors except the current one
-            echo 'Registering qemu-*-static binaries in the kernel'
-            local sudo=""
-            if [[ $(id -u) -ne 0 ]]; then
-	            sudo="sudo"
-            fi
-            ${sudo} "${KUBE_ROOT}/third_party/multiarch/qemu-user-static/register/register.sh" --reset -p yes
-            curl -sSL https://github.com/multiarch/qemu-user-static/releases/download/"${QEMUVERSION}"/x86_64_qemu-"${QEMUARCHS[$arch]}"-static.tar.gz | tar -xz -C "${temp_dir}"
-            # Ensure we don't get surprised by umask settings
-            chmod 0755 "${temp_dir}/qemu-${QEMUARCHS[$arch]}-static"
-            "${SED}" -i 's/CROSS_BUILD_//g' Dockerfile
-          fi
-        fi
-    elif [[ "${QEMUARCHS[$arch]}" != "${build_arch}" ]]; then
-		echo "skip cross-build $arch on non-supported platform ${build_arch}."
-		popd
-        continue
     else
-        "${SED}" -i '/CROSS_BUILD_/d' Dockerfile
+      # If no BASEIMAGE file is found, extract base image from Dockerfile
+      # The build-arg can't be empty
+      base_image=$(sed -n 's/^ARG BASEIMAGE=//p' "${dockerfile_name}")
     fi
 
-    docker buildx build --progress=plain --no-cache --pull --output=type="${output_type}" --platform "${os_name}/${arch}" \
-        --build-arg BASEIMAGE="${base_image}" --build-arg REGISTRY="${REGISTRY}" --build-arg OS_VERSION="${os_version}" \
-        -t "${REGISTRY}/${image}:${TAG}-${suffix}" -f "${dockerfile_name}" .
+    local -a build_args=(--progress=plain --no-cache --pull)
+    if [[ "${output_type}" == "registry" ]]; then
+      # Keep per-platform tags as image manifests for the docker manifest create step.
+      build_args+=(--provenance=false)
+    fi
+    build_args+=(
+      --output=type="${output_type}"
+      --platform "${os_name}/${arch}"
+      --build-arg BASEIMAGE="${base_image}"
+      --build-arg REGISTRY="${REGISTRY}"
+      --build-arg OS_VERSION="${os_version}"
+      --build-arg GOLANG_VERSION="${GOLANG_VERSION}"
+      --build-arg GOLANG_IMAGE="${GOLANG_IMAGE}"
+      --build-arg GOTOOLCHAIN="${GOTOOLCHAIN}"
+      -t "${REGISTRY}/${image}:${TAG}-${suffix}"
+      -f "${dockerfile_name}"
+      --label "image_version=${TAG}"
+      --label "commit_id=${GIT_COMMIT_ID}"
+      --label "git_url=https://github.com/kubernetes/kubernetes/tree/${GIT_COMMIT_ID}/test/images/${img_folder}"
+    )
 
+    docker buildx build "${build_args[@]}" .
     popd
   done
-}
-
-docker_version_check() {
-  # docker buildx has been introduced in 19.03, so we need to make sure we have it.
-  docker_version=$(docker version --format '{{.Client.Version}}' | cut -d"-" -f1)
-  if [[ ${docker_version} != 19.03.0 && ${docker_version} < 19.03.0 ]]; then
-    echo "Minimum docker version 19.03.0 is required for using docker buildx: ${docker_version}]"
-    exit 1
-  fi
 }
 
 # This function will push the docker images
 push() {
   local image=${1}
-  docker_version_check
 
   TAG=$(<"${image}"/VERSION)
+  local -a os_archs=()
   if [[ -f ${image}/BASEIMAGE ]]; then
-    os_archs=$(listOsArchs "$image")
+    kube::util::read-array os_archs < <(listOsArchs "$image")
   else
-    # prepend linux/ to the QEMUARCHS items.
-    os_archs=$(printf 'linux/%s\n' "${!QEMUARCHS[@]}")
+    os_archs=("${DEFAULT_IMAGE_PLATFORMS[@]}")
   fi
 
   pushd "${image}"
@@ -220,34 +200,23 @@ push() {
   kube::util::ensure-gnu-sed
 
   # reset manifest list; needed in case multiple images are being built / pushed.
-  manifest=()
+  local -a manifest=()
   # Make os_archs list into image manifest. Eg: 'linux/amd64 linux/ppc64le' to '${REGISTRY}/${image}:${TAG}-linux-amd64 ${REGISTRY}/${image}:${TAG}-linux-ppc64le'
-  while IFS='' read -r line; do manifest+=("$line"); done < <(echo "$os_archs" | "${SED}" "s~\/~-~g" | "${SED}" -e "s~[^ ]*~$REGISTRY\/$image:$TAG\-&~g")
+  for os_arch in "${os_archs[@]}"; do
+    manifest+=("${REGISTRY}/${image}:${TAG}-${os_arch//\//-}")
+  done
   docker manifest create --amend "${REGISTRY}/${image}:${TAG}" "${manifest[@]}"
 
-  # We will need the full registry name in order to set the "os.version" for Windows images.
-  # If the ${REGISTRY} dcesn't have any slashes, it means that it's on dockerhub.
-  registry_prefix=""
-  if [[ ! $REGISTRY =~ .*/.* ]]; then
-    registry_prefix="docker.io/"
-  fi
-  # The images in the manifest list are stored locally. The folder / file name is almost the same,
-  # with a few changes.
-  manifest_image_folder=$(echo "${registry_prefix}${REGISTRY}/${image}:${TAG}" | sed "s|/|_|g" | sed "s/:/-/")
-
-  for os_arch in ${os_archs}; do
+  for os_arch in "${os_archs[@]}"; do
     splitOsArch "${image}" "${os_arch}"
-    docker manifest annotate --os "${os_name}" --arch "${arch}" "${REGISTRY}/${image}:${TAG}" "${REGISTRY}/${image}:${TAG}-${suffix}"
 
     # For Windows images, we also need to include the "os.version" in the manifest list, so the Windows node
     # can pull the proper image it needs.
     if [[ "$os_name" = "windows" ]]; then
       full_version="${WINDOWS_OS_VERSIONS_MAP[$os_version]}"
-
-      # At the moment, docker manifest annotate doesn't allow us to set the os.version, so we'll have to
-      # it ourselves. The manifest list can be found locally as JSONs.
-      sed -i -r "s/(\"os\"\:\"windows\")/\0,\"os.version\":$full_version/" \
-        "${HOME}/.docker/manifests/${manifest_image_folder}/${manifest_image_folder}-${suffix}"
+      docker manifest annotate --os "${os_name}" --arch "${arch}" --os-version "${full_version}" "${REGISTRY}/${image}:${TAG}" "${REGISTRY}/${image}:${TAG}-${suffix}"
+    else
+      docker manifest annotate --os "${os_name}" --arch "${arch}" "${REGISTRY}/${image}:${TAG}" "${REGISTRY}/${image}:${TAG}-${suffix}"
     fi
   done
   popd
@@ -263,18 +232,16 @@ build_and_push() {
 }
 
 # This function is for building the go code
+# shellcheck disable=SC2153
 bin() {
-  local arch_prefix=""
-  if [[ "${ARCH:-}" == "arm" ]]; then
-    arch_prefix="GOARM=${GOARM:-7}"
-  fi
   for SRC in "$@";
   do
   docker run --rm -v "${TARGET}:${TARGET}:Z" -v "${KUBE_ROOT}":/go/src/k8s.io/kubernetes:Z \
-        golang:"${GOLANG_VERSION}" \
+        -e GOTOOLCHAIN="${GOTOOLCHAIN}" \
+        "${GOLANG_IMAGE}" \
         /bin/bash -c "\
                 cd /go/src/k8s.io/kubernetes/test/images/${SRC_DIR} && \
-                CGO_ENABLED=0 ${arch_prefix} GOOS=${OS} GOARCH=${ARCH} go build -a -installsuffix cgo --ldflags '-w' -o ${TARGET}/${SRC} ./$(dirname "${SRC}")"
+                CGO_ENABLED=0 GOOS=${OS} GOARCH=${ARCH} go build -buildvcs=false -a -installsuffix cgo --ldflags \"-w ${LD_FLAGS:-}\" -o ${TARGET}/${SRC} ./$(dirname "${SRC}")"
   done
 }
 
@@ -287,10 +254,10 @@ if [[ "${WHAT}" == "all-conformance" ]]; then
   # Discussed during Conformance Office Hours Meeting (2019.12.17):
   # https://docs.google.com/document/d/1W31nXh9RYAb_VaYkwuPLd1hFxuRX3iU0DmaQ4lkCsX8/edit#heading=h.l87lu17xm9bh
   shift
-  conformance_images=("busybox" "agnhost" "echoserver" "jessie-dnsutils" "kitten" "nautilus" "nonewprivs" "resource-consumer" "sample-apiserver")
+  conformance_images=("busybox" "agnhost" "glibc-dns-testing" "kitten" "nautilus" "nonewprivs" "resource-consumer" "sample-apiserver")
   for image in "${conformance_images[@]}"; do
-    eval "${TASK}" "${image}" "$@"
+    "${TASK}" "${image}" "$@"
   done
 else
-  eval "${TASK}" "$@"
+  "${TASK}" "$@"
 fi

@@ -1,4 +1,4 @@
-// +build freebsd
+//go:build freebsd
 
 /*
 Copyright 2020 The Kubernetes Authors.
@@ -21,10 +21,13 @@ package util
 import (
 	"testing"
 	"time"
+
+	"k8s.io/ktesting"
 )
 
 func TestGetBootTime(t *testing.T) {
-	boottime, err := GetBootTime()
+	logger, _ := ktesting.NewTestContext(t)
+	boottime, err := GetBootTime(logger)
 
 	if err != nil {
 		t.Errorf("Unable to get system uptime")

@@ -15,23 +15,21 @@
 OS ?= linux
 ARCH ?= amd64
 TARGET ?= $(CURDIR)
-GOARM = 7
-GOLANG_VERSION ?= latest
 SRC_DIR = $(notdir $(shell pwd))
+KUBE_CROSS_VERSION ?= $(shell cat ../../../build/build-image/cross/VERSION)
 export
 
-# Build v1.17.0 to ensure the current release supports a prior version of the sample apiserver
+# Build v1.32.1 to ensure the current release supports a prior version of the sample apiserver
 # Get without building to populate module cache
 # Then, get with OS/ARCH-specific env to build
 bin:
-	docker run --rm -i -v "${TARGET}:${TARGET}:Z" k8s.gcr.io/build-image/kube-cross:v1.16.0-1 \
+	docker run --rm -i -v "${TARGET}:${TARGET}:Z" registry.k8s.io/build-image/kube-cross:${KUBE_CROSS_VERSION} \
 		/bin/bash -c "\
-			mkdir -p /go/src /go/bin && \
-			GO111MODULE=on go get -d k8s.io/sample-apiserver@v0.17.0 && \
-			GO111MODULE=on CGO_ENABLED=0 GOARM=${GOARM} GOOS=${OS} GOARCH=${ARCH} go get k8s.io/sample-apiserver@v0.17.0 && \
-			find /go/bin -name sample-apiserver* -exec cp {} ${TARGET}/sample-apiserver \;"
-			# for arm, go install uses /go/bin/linux_arm, so just find the file and copy it to the
-			# root so we can copy it out from this throw away container image from a standard location.
-			# Windows executables have .exe extension, which is why we're searching sample-apiserver*
+			mkdir -p /go/src && \
+			git clone https://github.com/kubernetes/sample-apiserver /go/src/k8s.io/sample-apiserver && \
+			cd /go/src/k8s.io/sample-apiserver && \
+			git checkout tags/v0.33.7 && \
+			go mod tidy && \
+			GO111MODULE=on CGO_ENABLED=0 GOOS=${OS} GOARCH=${ARCH} go build -o ${TARGET}/sample-apiserver ."
 
 .PHONY: bin

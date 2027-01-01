@@ -7,9 +7,9 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/go-openapi/spec"
-	y1_1 "gopkg.in/yaml.v2"
-	y1_2 "gopkg.in/yaml.v3"
+	y1_1 "go.yaml.in/yaml/v2"
+	y1_2 "go.yaml.in/yaml/v3"
+	"k8s.io/kube-openapi/pkg/validation/spec"
 )
 
 // typeToTag maps OpenAPI schema types to yaml 1.2 tags
@@ -43,6 +43,14 @@ func FormatNonStringStyle(node *Node, schema spec.Schema) {
 			node.Style = 0
 		}
 	default:
+		return
+	}
+
+	// if the node tag is null, make sure we don't add any non-null tags
+	// https://github.com/kptdev/kpt/issues/2321
+	if node.Tag == NodeTagNull {
+		// must NOT quote null values
+		node.Style = 0
 		return
 	}
 	if tag, found := typeToTag[t]; found {

@@ -17,114 +17,53 @@ limitations under the License.
 package noderesources
 
 import (
-	"context"
-	"fmt"
 	"math"
+	"math/bits"
 
-	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/apis/config/validation"
-	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/helper"
 )
 
-const (
-	// RequestedToCapacityRatioName is the name of this plugin.
-	RequestedToCapacityRatioName = "RequestedToCapacityRatio"
-	maxUtilization               = 100
-)
+const maxUtilization = 100
 
-// NewRequestedToCapacityRatio initializes a new plugin and returns it.
-func NewRequestedToCapacityRatio(plArgs runtime.Object, handle framework.Handle) (framework.Plugin, error) {
-	args, err := getRequestedToCapacityRatioArgs(plArgs)
-	if err != nil {
-		return nil, err
+// scaledFraction returns part * max / whole in exact integer arithmetic, with
+// part clamped to [0, whole] so the result is limited to [0, max]. The 128-bit
+// intermediate via math/bits keeps the result exact where the direct int64
+// product would overflow.
+func scaledFraction(part, whole, max int64) int64 {
+	if whole <= 0 || part <= 0 {
+		return 0
 	}
-
-	if err := validation.ValidateRequestedToCapacityRatioArgs(args); err != nil {
-		return nil, err
+	if part >= whole {
+		return max
 	}
-
-	shape := make([]helper.FunctionShapePoint, 0, len(args.Shape))
-	for _, point := range args.Shape {
-		shape = append(shape, helper.FunctionShapePoint{
-			Utilization: int64(point.Utilization),
-			// MaxCustomPriorityScore may diverge from the max score used in the scheduler and defined by MaxNodeScore,
-			// therefore we need to scale the score returned by requested to capacity ratio to the score range
-			// used by the scheduler.
-			Score: int64(point.Score) * (framework.MaxNodeScore / config.MaxCustomPriorityScore),
-		})
+	if part <= math.MaxInt64/max {
+		return (part * max) / whole
 	}
-
-	resourceToWeightMap := make(resourceToWeightMap)
-	for _, resource := range args.Resources {
-		resourceToWeightMap[v1.ResourceName(resource.Name)] = resource.Weight
-		if resource.Weight == 0 {
-			// Apply the default weight.
-			resourceToWeightMap[v1.ResourceName(resource.Name)] = 1
-		}
-	}
-
-	return &RequestedToCapacityRatio{
-		handle: handle,
-		resourceAllocationScorer: resourceAllocationScorer{
-			RequestedToCapacityRatioName,
-			buildRequestedToCapacityRatioScorerFunction(shape, resourceToWeightMap),
-			resourceToWeightMap,
-		},
-	}, nil
+	hi, lo := bits.Mul64(uint64(part), uint64(max))
+	quo, _ := bits.Div64(hi, lo, uint64(whole))
+	return int64(quo)
 }
 
-func getRequestedToCapacityRatioArgs(obj runtime.Object) (config.RequestedToCapacityRatioArgs, error) {
-	ptr, ok := obj.(*config.RequestedToCapacityRatioArgs)
-	if !ok {
-		return config.RequestedToCapacityRatioArgs{}, fmt.Errorf("want args to be of type RequestedToCapacityRatioArgs, got %T", obj)
-	}
-	return *ptr, nil
-}
-
-// RequestedToCapacityRatio is a score plugin that allow users to apply bin packing
+// buildRequestedToCapacityRatioScorerFunction allows users to apply bin packing
 // on core resources like CPU, Memory as well as extended resources like accelerators.
-type RequestedToCapacityRatio struct {
-	handle framework.Handle
-	resourceAllocationScorer
-}
-
-var _ framework.ScorePlugin = &RequestedToCapacityRatio{}
-
-// Name returns name of the plugin. It is used in logs, etc.
-func (pl *RequestedToCapacityRatio) Name() string {
-	return RequestedToCapacityRatioName
-}
-
-// Score invoked at the score extension point.
-func (pl *RequestedToCapacityRatio) Score(ctx context.Context, _ *framework.CycleState, pod *v1.Pod, nodeName string) (int64, *framework.Status) {
-	nodeInfo, err := pl.handle.SnapshotSharedLister().NodeInfos().Get(nodeName)
-	if err != nil {
-		return 0, framework.AsStatus(fmt.Errorf("getting node %q from Snapshot: %w", nodeName, err))
-	}
-	return pl.score(pod, nodeInfo)
-}
-
-// ScoreExtensions of the Score plugin.
-func (pl *RequestedToCapacityRatio) ScoreExtensions() framework.ScoreExtensions {
-	return nil
-}
-
-func buildRequestedToCapacityRatioScorerFunction(scoringFunctionShape helper.FunctionShape, resourceToWeightMap resourceToWeightMap) func(resourceToValueMap, resourceToValueMap, bool, int, int) int64 {
+func buildRequestedToCapacityRatioScorerFunction(scoringFunctionShape helper.FunctionShape, resources []config.ResourceSpec) func([]int64, []int64, []int64) int64 {
 	rawScoringFunction := helper.BuildBrokenLinearFunction(scoringFunctionShape)
 	resourceScoringFunction := func(requested, capacity int64) int64 {
 		if capacity == 0 || requested > capacity {
 			return rawScoringFunction(maxUtilization)
 		}
-
-		return rawScoringFunction(maxUtilization - (capacity-requested)*maxUtilization/capacity)
+		return rawScoringFunction(scaledFraction(requested, capacity, maxUtilization))
 	}
-	return func(requested, allocable resourceToValueMap, includeVolumes bool, requestedVolumes int, allocatableVolumes int) int64 {
+	return func(requested, _, allocable []int64) int64 {
 		var nodeScore, weightSum int64
-		for resource, weight := range resourceToWeightMap {
-			resourceScore := resourceScoringFunction(requested[resource], allocable[resource])
+		for i := range requested {
+			if allocable[i] == 0 {
+				continue
+			}
+			weight := resources[i].Weight
+			resourceScore := resourceScoringFunction(requested[i], allocable[i])
 			if resourceScore > 0 {
 				nodeScore += resourceScore * weight
 				weightSum += weight
@@ -135,4 +74,19 @@ func buildRequestedToCapacityRatioScorerFunction(scoringFunctionShape helper.Fun
 		}
 		return int64(math.Round(float64(nodeScore) / float64(weightSum)))
 	}
+}
+
+func requestedToCapacityRatioScorer(resources []config.ResourceSpec, shape []config.UtilizationShapePoint) func([]int64, []int64, []int64) int64 {
+	shapes := make([]helper.FunctionShapePoint, 0, len(shape))
+	for _, point := range shape {
+		shapes = append(shapes, helper.FunctionShapePoint{
+			Utilization: int64(point.Utilization),
+			// MaxCustomPriorityScore may diverge from the max score used in the scheduler and defined by MaxNodeScore,
+			// therefore we need to scale the score returned by requested to capacity ratio to the score range
+			// used by the scheduler.
+			Score: int64(point.Score) * (fwk.MaxNodeScore / config.MaxCustomPriorityScore),
+		})
+	}
+
+	return buildRequestedToCapacityRatioScorerFunction(shapes, resources)
 }

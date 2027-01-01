@@ -22,13 +22,13 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"math/rand"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,10 +105,6 @@ var (
 	// for watch request, test GOAWAY server push 1 byte in every second.
 	responseBody = []byte("hello")
 
-	// responseBodySize is the size of response body which test GOAWAY server sent for watch request,
-	// used to check if watch request was broken by GOAWAY frame.
-	responseBodySize = len(responseBody)
-
 	// requestPostBody is the request body which client must send to test GOAWAY server for POST method,
 	// otherwise, test GOAWAY server will respond 400 HTTP status code.
 	requestPostBody = responseBody
@@ -146,7 +142,7 @@ func newTestGOAWAYServer() (*httptest.Server, error) {
 		return
 	})
 	postHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqBody, err := ioutil.ReadAll(r.Body)
+		reqBody, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -190,41 +186,9 @@ type watchResponse struct {
 	err error
 }
 
-// newGOAWAYClient return a configured http client which used to request test GOAWAY server, a dial may specified
-// to encounter the TCP connection.
-func newGOAWAYClient(dial func(network, addr string, cfg *tls.Config) (net.Conn, error)) (*http.Client, error) {
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: true,
-		NextProtos:         []string{http2.NextProtoTLS},
-	}
-
-	tr := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		TLSHandshakeTimeout: 10 * time.Second,
-		TLSClientConfig:     tlsConfig,
-		MaxIdleConnsPerHost: 25,
-		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if dial != nil {
-				return dial(network, addr, tlsConfig)
-			}
-
-			return tls.Dial(network, addr, tlsConfig)
-		},
-	}
-	if err := http2.ConfigureTransport(tr); err != nil {
-		return nil, err
-	}
-
-	client := &http.Client{
-		Transport: tr,
-	}
-
-	return client, nil
-}
-
 // requestGOAWAYServer request test GOAWAY server using specified method and data according to the given url.
 // A non-nil channel will be returned if the request is watch, and a watchResponse can be got from the channel when watch done.
-func requestGOAWAYServer(client *http.Client, serverBaseURL, url string) (<-chan watchResponse, error) {
+func requestGOAWAYServer(ctx context.Context, client *http.Client, serverBaseURL, url string) (<-chan watchResponse, error) {
 	method := http.MethodGet
 	var reqBody io.Reader
 
@@ -233,7 +197,7 @@ func requestGOAWAYServer(client *http.Client, serverBaseURL, url string) (<-chan
 		reqBody = bytes.NewReader(requestPostBody)
 	}
 
-	req, err := http.NewRequest(method, serverBaseURL+url, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, serverBaseURL+url, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("unexpect new request error: %v", err)
 	}
@@ -244,7 +208,7 @@ func requestGOAWAYServer(client *http.Client, serverBaseURL, url string) (<-chan
 
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		body, err := ioutil.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read response body and status code is %d, error: %v", resp.StatusCode, err)
 		}
@@ -284,7 +248,7 @@ func requestGOAWAYServer(client *http.Client, serverBaseURL, url string) (<-chan
 	}
 
 	defer resp.Body.Close()
-	body, err := ioutil.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body, error: %v", err)
 	}
@@ -342,28 +306,35 @@ func TestClientReceivedGOAWAY(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			// localAddr indicates how many TCP connection set up
-			localAddr := make([]string, 0)
-
-			client, err := newGOAWAYClient(func(network, addr string, cfg *tls.Config) (conn net.Conn, err error) {
-				conn, err = tls.Dial(network, addr, cfg)
-				if err != nil {
-					t.Fatalf("unexpect connection err: %v", err)
-				}
-
-				mu.Lock()
-				localAddr = append(localAddr, conn.LocalAddr().String())
-				mu.Unlock()
-				return
+			// conns counts the connections that the requests use and not the dials,
+			// because the transport can dial a connection that no request uses.
+			var conns atomic.Int64
+			ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					if !info.Reused {
+						conns.Add(1)
+					}
+				},
 			})
-			if err != nil {
-				t.Fatalf("failed to set-up client, err: %v", err)
+
+			// create the http client
+			tlsConfig := &tls.Config{
+				InsecureSkipVerify: true,
+				NextProtos:         []string{http2.NextProtoTLS},
+			}
+			tr := &http.Transport{
+				TLSHandshakeTimeout: 10 * time.Second,
+				TLSClientConfig:     tlsConfig,
+				ForceAttemptHTTP2:   true,
+			}
+
+			client := &http.Client{
+				Transport: tr,
 			}
 
 			watchChs := make([]<-chan watchResponse, 0)
 			for _, url := range tc.reqs {
-				w, err := requestGOAWAYServer(client, s.URL, url)
+				w, err := requestGOAWAYServer(ctx, client, s.URL, url)
 				if err != nil {
 					t.Fatalf("failed to request server, err: %v", err)
 				}
@@ -373,8 +344,8 @@ func TestClientReceivedGOAWAY(t *testing.T) {
 			}
 
 			// check TCP connection count
-			if tc.expectConnections != len(localAddr) {
-				t.Fatalf("expect TCP connection: %d, actual: %d", tc.expectConnections, len(localAddr))
+			if int64(tc.expectConnections) != conns.Load() {
+				t.Fatalf("expect TCP connection: %d, actual: %d", tc.expectConnections, conns.Load())
 			}
 
 			// check if watch request is broken by GOAWAY frame
@@ -445,7 +416,23 @@ func TestGOAWAYConcurrency(t *testing.T) {
 	s.StartTLS()
 	defer s.Close()
 
-	client, err := newGOAWAYClient(nil)
+	// create the http client
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{http2.NextProtoTLS},
+	}
+	tr := &http.Transport{
+		TLSHandshakeTimeout: 10 * time.Second,
+		TLSClientConfig:     tlsConfig,
+		MaxIdleConnsPerHost: 25,
+	}
+	if err := http2.ConfigureTransport(tr); err != nil {
+		t.Fatalf("failed to configure http transport, err: %v", err)
+	}
+
+	client := &http.Client{
+		Transport: tr,
+	}
 	if err != nil {
 		t.Fatalf("failed to set-up client, err: %v", err)
 	}
@@ -485,7 +472,7 @@ func TestGOAWAYConcurrency(t *testing.T) {
 					return
 				}
 
-				w, err := requestGOAWAYServer(client, s.URL, url)
+				w, err := requestGOAWAYServer(t.Context(), client, s.URL, url)
 				if err != nil {
 					t.Errorf("failed to request %q, err: %v", url, err)
 				}

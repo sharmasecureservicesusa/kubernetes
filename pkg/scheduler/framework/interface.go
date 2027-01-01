@@ -20,528 +20,513 @@ package framework
 
 import (
 	"context"
-	"errors"
-	"math"
-	"strings"
+	"sync"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/informers"
-	clientset "k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/tools/events"
+	"k8s.io/apimachinery/pkg/util/sets"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/kubernetes/pkg/scheduler/internal/parallelize"
 )
 
-// NodeScoreList declares a list of nodes and their scores.
-type NodeScoreList []NodeScore
-
-// NodeScore is a struct with node name and score.
-type NodeScore struct {
-	Name  string
-	Score int64
+// NodeToStatus contains the statuses of the Nodes where the incoming Pod was not schedulable.
+type NodeToStatus struct {
+	// nodeToStatus contains specific statuses of the nodes.
+	nodeToStatus map[string]*fwk.Status
+	// absentNodesStatus defines a status for all nodes that are absent in nodeToStatus map.
+	// By default, all absent nodes are UnschedulableAndUnresolvable.
+	absentNodesStatus *fwk.Status
 }
 
-// PluginToNodeScores declares a map from plugin name to its NodeScoreList.
-type PluginToNodeScores map[string]NodeScoreList
-
-// NodeToStatusMap declares map from node name to its status.
-type NodeToStatusMap map[string]*Status
-
-// Code is the Status code/type which is returned from plugins.
-type Code int
-
-// These are predefined codes used in a Status.
-const (
-	// Success means that plugin ran correctly and found pod schedulable.
-	// NOTE: A nil status is also considered as "Success".
-	Success Code = iota
-	// Error is used for internal plugin errors, unexpected input, etc.
-	Error
-	// Unschedulable is used when a plugin finds a pod unschedulable. The scheduler might attempt to
-	// preempt other pods to get this pod scheduled. Use UnschedulableAndUnresolvable to make the
-	// scheduler skip preemption.
-	// The accompanying status message should explain why the pod is unschedulable.
-	Unschedulable
-	// UnschedulableAndUnresolvable is used when a plugin finds a pod unschedulable and
-	// preemption would not change anything. Plugins should return Unschedulable if it is possible
-	// that the pod can get scheduled with preemption.
-	// The accompanying status message should explain why the pod is unschedulable.
-	UnschedulableAndUnresolvable
-	// Wait is used when a Permit plugin finds a pod scheduling should wait.
-	Wait
-	// Skip is used when a Bind plugin chooses to skip binding.
-	Skip
-)
-
-// This list should be exactly the same as the codes iota defined above in the same order.
-var codes = []string{"Success", "Error", "Unschedulable", "UnschedulableAndUnresolvable", "Wait", "Skip"}
-
-// statusPrecedence defines a map from status to its precedence, larger value means higher precedent.
-var statusPrecedence = map[Code]int{
-	Error:                        3,
-	UnschedulableAndUnresolvable: 2,
-	Unschedulable:                1,
-	// Any other statuses we know today, `Skip` or `Wait`, will take precedence over `Success`.
-	Success: -1,
+// NewDefaultNodeToStatus creates NodeToStatus without any node in the map.
+// The absentNodesStatus is set by default to UnschedulableAndUnresolvable.
+func NewDefaultNodeToStatus() *NodeToStatus {
+	return NewNodeToStatus(make(map[string]*fwk.Status), fwk.NewStatus(fwk.UnschedulableAndUnresolvable))
 }
 
-func (c Code) String() string {
-	return codes[c]
-}
-
-const (
-	// MaxNodeScore is the maximum score a Score plugin is expected to return.
-	MaxNodeScore int64 = 100
-
-	// MinNodeScore is the minimum score a Score plugin is expected to return.
-	MinNodeScore int64 = 0
-
-	// MaxTotalScore is the maximum total score.
-	MaxTotalScore int64 = math.MaxInt64
-)
-
-// Status indicates the result of running a plugin. It consists of a code, a
-// message, (optionally) an error and an plugin name it fails by. When the status
-// code is not `Success`, the reasons should explain why.
-// NOTE: A nil Status is also considered as Success.
-type Status struct {
-	code    Code
-	reasons []string
-	err     error
-	// failedPlugin is an optional field that records the plugin name a Pod failed by.
-	// It's set by the framework when code is Error, Unschedulable or UnschedulableAndUnresolvable.
-	failedPlugin string
-}
-
-// Code returns code of the Status.
-func (s *Status) Code() Code {
-	if s == nil {
-		return Success
+// NewNodeToStatus creates NodeToStatus initialized with given nodeToStatus and absentNodesStatus.
+func NewNodeToStatus(nodeToStatus map[string]*fwk.Status, absentNodesStatus *fwk.Status) *NodeToStatus {
+	return &NodeToStatus{
+		nodeToStatus:      nodeToStatus,
+		absentNodesStatus: absentNodesStatus,
 	}
-	return s.code
 }
 
-// Message returns a concatenated message on reasons of the Status.
-func (s *Status) Message() string {
-	if s == nil {
-		return ""
+// Get returns the status for given nodeName. If the node is not in the map, the absentNodesStatus is returned.
+func (m *NodeToStatus) Get(nodeName string) *fwk.Status {
+	if status, ok := m.nodeToStatus[nodeName]; ok {
+		return status
 	}
-	return strings.Join(s.reasons, ", ")
+	return m.absentNodesStatus
 }
 
-// SetFailedPlugin sets the given plugin name to s.failedPlugin.
-func (s *Status) SetFailedPlugin(plugin string) {
-	s.failedPlugin = plugin
+// Set sets status for given nodeName.
+func (m *NodeToStatus) Set(nodeName string, status *fwk.Status) {
+	m.nodeToStatus[nodeName] = status
 }
 
-// WithFailedPlugin sets the given plugin name to s.failedPlugin,
-// and returns the given status object.
-func (s *Status) WithFailedPlugin(plugin string) *Status {
-	s.SetFailedPlugin(plugin)
+// Len returns length of nodeToStatus map. It is not aware of number of absent nodes.
+func (m *NodeToStatus) Len() int {
+	return len(m.nodeToStatus)
+}
+
+// AbsentNodesStatus returns absentNodesStatus value.
+func (m *NodeToStatus) AbsentNodesStatus() *fwk.Status {
+	return m.absentNodesStatus
+}
+
+// SetAbsentNodesStatus sets absentNodesStatus value.
+func (m *NodeToStatus) SetAbsentNodesStatus(status *fwk.Status) {
+	m.absentNodesStatus = status
+}
+
+// ForEachExplicitNode runs fn for each node which status is explicitly set.
+// Imporatant note, it runs the fn only for nodes with a status explicitly registered,
+// and hence may not run the fn for all existing nodes.
+// For example, if PreFilter rejects all Nodes, the scheduler would NOT set a failure status to every Node,
+// but set a failure status as AbsentNodesStatus.
+// You're supposed to get a status from AbsentNodesStatus(), and consider all other nodes that are rejected by them.
+func (m *NodeToStatus) ForEachExplicitNode(fn func(nodeName string, status *fwk.Status)) {
+	for nodeName, status := range m.nodeToStatus {
+		fn(nodeName, status)
+	}
+}
+
+// NodesForStatusCode returns a list of NodeInfos for the nodes that matches a given status code.
+// If the absentNodesStatus matches the code, all existing nodes are fetched using nodeLister
+// and filtered using NodeToStatus.Get.
+// If the absentNodesStatus doesn't match the code, nodeToStatus map is used to create a list of nodes
+// and nodeLister.Get is used to obtain NodeInfo for each.
+func (m *NodeToStatus) NodesForStatusCode(nodeLister fwk.NodeInfoLister, code fwk.Code) ([]fwk.NodeInfo, error) {
+	var resultNodes []fwk.NodeInfo
+
+	if m.AbsentNodesStatus().Code() == code {
+		allNodes, err := nodeLister.List()
+		if err != nil {
+			return nil, err
+		}
+		if m.Len() == 0 {
+			// All nodes are absent and status code is matching, so can return all nodes.
+			return allNodes, nil
+		}
+		// Need to find all the nodes that are absent or have a matching code using the allNodes.
+		for _, node := range allNodes {
+			nodeName := node.Node().Name
+			if status := m.Get(nodeName); status.Code() == code {
+				resultNodes = append(resultNodes, node)
+			}
+		}
+		return resultNodes, nil
+	}
+
+	m.ForEachExplicitNode(func(nodeName string, status *fwk.Status) {
+		if status.Code() == code {
+			if nodeInfo, err := nodeLister.Get(nodeName); err == nil {
+				resultNodes = append(resultNodes, nodeInfo)
+			}
+		}
+	})
+
+	return resultNodes, nil
+}
+
+// PodsToActivateKey is a reserved state key for stashing pods.
+// If the stashed pods are present in unschedulableEntities or backoffQ，they will be
+// activated (i.e., moved to activeQ) in two phases:
+// - end of a scheduling cycle if it succeeds (will be cleared from `PodsToActivate` if activated)
+// - end of a binding cycle if it succeeds
+var PodsToActivateKey fwk.StateKey = "kubernetes.io/pods-to-activate"
+
+// PodsToActivate stores pods to be activated.
+type PodsToActivate struct {
+	sync.Mutex
+	// Map is keyed with namespaced pod name, and valued with the pod.
+	Map map[string]*v1.Pod
+}
+
+// Clone just returns the same state.
+func (s *PodsToActivate) Clone() fwk.StateData {
 	return s
 }
 
-// FailedPlugin returns the failed plugin name.
-func (s *Status) FailedPlugin() string {
-	return s.failedPlugin
+// NewPodsToActivate instantiates a PodsToActivate object.
+func NewPodsToActivate() *PodsToActivate {
+	return &PodsToActivate{Map: make(map[string]*v1.Pod)}
 }
 
-// Reasons returns reasons of the Status.
-func (s *Status) Reasons() []string {
-	return s.reasons
+// SortedScoredNodes is a list of scored nodes, returned from scheduling.
+type SortedScoredNodes interface {
+	Pop() fwk.NodePluginScores
+	Len() int
+	// Ranked reports whether the nodes are ordered by node rank first.
+	Ranked() bool
+	// UnorderedList returns all nodes in heap-internal order (not sorted by score).
+	UnorderedList() []fwk.NodePluginScores
 }
 
-// AppendReason appends given reason to the Status.
-func (s *Status) AppendReason(reason string) {
-	s.reasons = append(s.reasons, reason)
+// NodeWithRank associates a NodeInfo with a non-negative integer rank.
+// Lower rank values represent better nodes (rank 0 is best).
+type NodeWithRank struct {
+	NodeInfo fwk.NodeInfo
+	Rank     int
 }
 
-// IsSuccess returns true if and only if "Status" is nil or Code is "Success".
-func (s *Status) IsSuccess() bool {
-	return s.Code() == Success
+// RankNodesPlugin is an interface for plugins that rank candidate nodes
+// before Filter during PodGroup scheduling cycles.
+type RankNodesPlugin interface {
+	fwk.Plugin
+	// RankNodes ranks the given nodes for the pod. Nodes should be returned
+	// ordered by non-decreasing Rank (0 is best). If the plugin does not wish
+	// to rank nodes for this cycle, it may return a Skip status.
+	RankNodes(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) ([]NodeWithRank, *fwk.Status)
 }
 
-// IsUnschedulable returns true if "Status" is Unschedulable (Unschedulable or UnschedulableAndUnresolvable).
-func (s *Status) IsUnschedulable() bool {
-	code := s.Code()
-	return code == Unschedulable || code == UnschedulableAndUnresolvable
+// NominationEvent describes resources which became available, as the
+// informer would report it if a pod had released them, for example a
+// ResourceClaim update which removes an allocation.
+//
+// TODO(KEP-5690): before beta, address two gaps of these synthetic events:
+//   - OldObj and NewObj are fabricated API objects which the scheduling queue
+//     passes to the queueing hints of all plugins registered for the event,
+//     out of sync with the informers. Use a dedicated ClusterEvent for
+//     nominations (with the pod and the node name) instead, or route a
+//     NominationEvent only to the plugin which returned it.
+//   - The scheduling queue moves pods for these events synchronously, while
+//     it is locked, also in the scheduling goroutine. Only the state updates
+//     of AddNomination and RemoveNomination need to be synchronous; moving
+//     pods, which scans all unschedulable pods, should happen outside of it.
+type NominationEvent struct {
+	Event  fwk.ClusterEvent
+	OldObj any
+	NewObj any
 }
 
-// AsError returns nil if the status is a success; otherwise returns an "error" object
-// with a concatenated message on reasons of the Status.
-func (s *Status) AsError() error {
-	if s.IsSuccess() {
-		return nil
-	}
-	if s.err != nil {
-		return s.err
-	}
-	return errors.New(s.Message())
+// NominationChangeResult is what a plugin returns when a nomination got
+// added, replaced or removed.
+type NominationChangeResult struct {
+	// Events describe resources which became available because of the
+	// change. The scheduler lets pods with lower or equal priority than the
+	// nominated pod retry with them, like after a real release of those
+	// resources.
+	Events []NominationEvent
 }
 
-// Equal checks equality of two statuses. This is useful for testing with
-// cmp.Equal.
-func (s *Status) Equal(x *Status) bool {
-	if s == nil || x == nil {
-		return s.IsSuccess() && x.IsSuccess()
-	}
-	if s.code != x.code {
-		return false
-	}
-	if s.code == Error {
-		return cmp.Equal(s.err, x.err, cmpopts.EquateErrors())
-	}
-	return cmp.Equal(s.reasons, x.reasons)
-}
-
-// NewStatus makes a Status out of the given arguments and returns its pointer.
-func NewStatus(code Code, reasons ...string) *Status {
-	s := &Status{
-		code:    code,
-		reasons: reasons,
-	}
-	if code == Error {
-		s.err = errors.New(s.Message())
-	}
-	return s
-}
-
-// AsStatus wraps an error in a Status.
-func AsStatus(err error) *Status {
-	return &Status{
-		code:    Error,
-		reasons: []string{err.Error()},
-		err:     err,
-	}
-}
-
-// PluginToStatus maps plugin name to status. Currently used to identify which Filter plugin
-// returned which status.
-type PluginToStatus map[string]*Status
-
-// Merge merges the statuses in the map into one. The resulting status code have the following
-// precedence: Error, UnschedulableAndUnresolvable, Unschedulable.
-func (p PluginToStatus) Merge() *Status {
-	if len(p) == 0 {
-		return nil
-	}
-
-	finalStatus := NewStatus(Success)
-	for _, s := range p {
-		if s.Code() == Error {
-			finalStatus.err = s.AsError()
-		}
-		if statusPrecedence[s.Code()] > statusPrecedence[finalStatus.code] {
-			finalStatus.code = s.Code()
-			// Same as code, we keep the most relevant failedPlugin in the returned Status.
-			finalStatus.failedPlugin = s.FailedPlugin()
-		}
-
-		for _, r := range s.reasons {
-			finalStatus.AppendReason(r)
-		}
-	}
-
-	return finalStatus
-}
-
-// WaitingPod represents a pod currently waiting in the permit phase.
-type WaitingPod interface {
-	// GetPod returns a reference to the waiting pod.
-	GetPod() *v1.Pod
-	// GetPendingPlugins returns a list of pending Permit plugin's name.
-	GetPendingPlugins() []string
-	// Allow declares the waiting pod is allowed to be scheduled by the plugin named as "pluginName".
-	// If this is the last remaining plugin to allow, then a success signal is delivered
-	// to unblock the pod.
-	Allow(pluginName string)
-	// Reject declares the waiting pod unschedulable.
-	Reject(pluginName, msg string)
-}
-
-// Plugin is the parent type for all the scheduling framework plugins.
-type Plugin interface {
-	Name() string
-}
-
-// LessFunc is the function to sort pod info
-type LessFunc func(podInfo1, podInfo2 *QueuedPodInfo) bool
-
-// QueueSortPlugin is an interface that must be implemented by "QueueSort" plugins.
-// These plugins are used to sort pods in the scheduling queue. Only one queue sort
-// plugin may be enabled at a time.
-type QueueSortPlugin interface {
-	Plugin
-	// Less are used to sort pods in the scheduling queue.
-	Less(*QueuedPodInfo, *QueuedPodInfo) bool
-}
-
-// EnqueueExtensions is an optional interface that plugins can implement to efficiently
-// move unschedulable Pods in internal scheduling queues.
-type EnqueueExtensions interface {
-	// EventsToRegister returns a series of interested events that
-	// will be registered when instantiating the internal scheduling queue.
-	// Note: the returned list needs to be static (not depend on configuration parameters);
-	// otherwise it would lead to undefined behavior.
-	EventsToRegister() []ClusterEvent
-}
-
-// PreFilterExtensions is an interface that is included in plugins that allow specifying
-// callbacks to make incremental updates to its supposedly pre-calculated
-// state.
-type PreFilterExtensions interface {
-	// AddPod is called by the framework while trying to evaluate the impact
-	// of adding podToAdd to the node while scheduling podToSchedule.
-	AddPod(ctx context.Context, state *CycleState, podToSchedule *v1.Pod, podInfoToAdd *PodInfo, nodeInfo *NodeInfo) *Status
-	// RemovePod is called by the framework while trying to evaluate the impact
-	// of removing podToRemove from the node while scheduling podToSchedule.
-	RemovePod(ctx context.Context, state *CycleState, podToSchedule *v1.Pod, podInfoToRemove *PodInfo, nodeInfo *NodeInfo) *Status
-}
-
-// PreFilterPlugin is an interface that must be implemented by "PreFilter" plugins.
-// These plugins are called at the beginning of the scheduling cycle.
-type PreFilterPlugin interface {
-	Plugin
-	// PreFilter is called at the beginning of the scheduling cycle. All PreFilter
-	// plugins must return success or the pod will be rejected.
-	PreFilter(ctx context.Context, state *CycleState, p *v1.Pod) *Status
-	// PreFilterExtensions returns a PreFilterExtensions interface if the plugin implements one,
-	// or nil if it does not. A Pre-filter plugin can provide extensions to incrementally
-	// modify its pre-processed info. The framework guarantees that the extensions
-	// AddPod/RemovePod will only be called after PreFilter, possibly on a cloned
-	// CycleState, and may call those functions more than once before calling
-	// Filter again on a specific node.
-	PreFilterExtensions() PreFilterExtensions
-}
-
-// FilterPlugin is an interface for Filter plugins. These plugins are called at the
-// filter extension point for filtering out hosts that cannot run a pod.
-// This concept used to be called 'predicate' in the original scheduler.
-// These plugins should return "Success", "Unschedulable" or "Error" in Status.code.
-// However, the scheduler accepts other valid codes as well.
-// Anything other than "Success" will lead to exclusion of the given host from
-// running the pod.
-type FilterPlugin interface {
-	Plugin
-	// Filter is called by the scheduling framework.
-	// All FilterPlugins should return "Success" to declare that
-	// the given node fits the pod. If Filter doesn't return "Success",
-	// it will return "Unschedulable", "UnschedulableAndUnresolvable" or "Error".
-	// For the node being evaluated, Filter plugins should look at the passed
-	// nodeInfo reference for this particular node's information (e.g., pods
-	// considered to be running on the node) instead of looking it up in the
-	// NodeInfoSnapshot because we don't guarantee that they will be the same.
-	// For example, during preemption, we may pass a copy of the original
-	// nodeInfo object that has some pods removed from it to evaluate the
-	// possibility of preempting them to schedule the target pod.
-	Filter(ctx context.Context, state *CycleState, pod *v1.Pod, nodeInfo *NodeInfo) *Status
-}
-
-// PostFilterPlugin is an interface for "PostFilter" plugins. These plugins are called
-// after a pod cannot be scheduled.
-type PostFilterPlugin interface {
-	Plugin
-	// PostFilter is called by the scheduling framework.
-	// A PostFilter plugin should return one of the following statuses:
-	// - Unschedulable: the plugin gets executed successfully but the pod cannot be made schedulable.
-	// - Success: the plugin gets executed successfully and the pod can be made schedulable.
-	// - Error: the plugin aborts due to some internal error.
+// NominationExtensions is an optional interface for plugins which keep
+// in-memory state about the resources that a pod is going to get on the node
+// which the PodNominator nominates it to, like devices which preemption freed
+// for the pod. A change of the nominated node is a removal followed by an
+// addition. A nomination to the same node again, by a PostFilter plugin, is
+// an addition which replaces the previous one.
+//
+// When a nominated pod gets assumed, its nomination only ends once Reserve
+// and Permit let it through, so plugins can compare the resources of the
+// nomination with what the pod reserved and return events only for resources
+// which the pod does not keep. If Reserve or Permit reject the pod, the
+// nomination ends when it gets cleared afterwards, after Unreserve. Assumed
+// pods are accounted for by Reserve and Unreserve, as usual.
+//
+// None of these calls applies nominations for scheduling. That is left to
+// PreFilterExtensions: the framework calls AddPod for the nominated pods
+// with priority >= priority(pod) (excluding pod itself), and plugins apply
+// the nomination of such a pod there.
+//
+// PrepareNomination runs on the scheduling goroutine after PostFilter (while
+// CycleState is still live) when a failed scheduling cycle nominates a node.
+// AddNomination and RemoveNomination run under PriorityQueue.lock, from any
+// goroutine, when PodNominator adds, replaces, or removes a nomination (in
+// FailureHandler, prepareForBindingCycle, or informer handlers). All three
+// methods must stay fast, and AddNomination and RemoveNomination must not call
+// back into the scheduling queue or the API server.
+//
+// Pods of pod groups and shared claims are not supported yet: none of these
+// get called for a pod of a pod group, whose nomination a pod group
+// scheduling cycle removes and restores for every placement which it tries.
+//
+// The interface is internal to kube-scheduler and only used when the
+// DRAPreemption feature gate is enabled. It may change or move into the
+// framework before KEP-5690 graduates.
+type NominationExtensions interface {
+	fwk.Plugin
+	// PrepareNomination is called after PostFilter when a failed scheduling
+	// cycle nominates pod to nodeName, while the CycleState of the cycle is
+	// still live. It extracts and returns opaque nomination data (or nil) for
+	// pod on nodeName outside PriorityQueue.lock; like AddNomination and
+	// RemoveNomination, it runs synchronously and must stay fast.
 	//
-	// Informational plugins should be configured ahead of other ones, and always return Unschedulable status.
-	// Optionally, a non-nil PostFilterResult may be returned along with a Success status. For example,
-	// a preemption plugin may choose to return nominatedNodeName, so that framework can reuse that to update the
-	// preemptor pod's .spec.status.nominatedNodeName field.
-	PostFilter(ctx context.Context, state *CycleState, pod *v1.Pod, filteredNodeStatusMap NodeToStatusMap) (*PostFilterResult, *Status)
+	// If PodNominator commits that nomination right afterwards, the framework
+	// passes this value as nominationData to AddNomination of the same plugin;
+	// otherwise it drops the value, for example if the pod got deleted. It
+	// exists because the PodNominator doesn't have the CycleState. It may go
+	// away once nominations carry the information which a cycle selected
+	// besides the node, which may be more than resources, e.g. a topology
+	// placement.
+	//
+	// PrepareNomination must not change the state of the plugin: when the
+	// framework drops the value, the plugin gets neither an AddNomination nor
+	// a RemoveNomination call to clean up.
+	PrepareNomination(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) any
+	// AddNomination is called when pod got nominated to nodeName.
+	// nominationData is the opaque nomination data that PrepareNomination
+	// returned for this nomination, nil if nothing was prepared for it, for
+	// example for nominations read from the API. Each value returned by
+	// PrepareNomination gets passed at most once.
+	//
+	// If the pod was nominated to nodeName already, plugins replace the
+	// previous nomination and return events for its resources which the new
+	// one doesn't keep, like RemoveNomination.
+	AddNomination(ctx context.Context, pod *v1.Pod, nodeName string, nominationData any) NominationChangeResult
+	// RemoveNomination is called when the nomination of pod to nodeName
+	// ended, including when the pod got assumed, bound or deleted. Plugins
+	// return events for the resources of the nomination which become
+	// available, as if a pod using them got removed, e.g. ResourceClaim
+	// updates which clear the allocation, and drop it.
+	//
+	// When the nomination ends because the pod got assumed and Reserve and
+	// Permit succeeded, pod.Spec.NodeName is the node that the pod is assumed
+	// on, so plugins can compare the nomination with what the pod reserved
+	// there. Otherwise pod.Spec.NodeName is empty.
+	RemoveNomination(ctx context.Context, pod *v1.Pod, nodeName string) NominationChangeResult
 }
 
-// PreScorePlugin is an interface for "PreScore" plugin. PreScore is an
-// informational extension point. Plugins will be called with a list of nodes
-// that passed the filtering phase. A plugin may use this data to update internal
-// state or to generate logs/metrics.
-type PreScorePlugin interface {
-	Plugin
-	// PreScore is called by the scheduling framework after a list of nodes
-	// passed the filtering phase. All prescore plugins must return success or
-	// the pod will be rejected
-	PreScore(ctx context.Context, state *CycleState, pod *v1.Pod, nodes []*v1.Node) *Status
+// NominationExtensionsRunner runs the NominationExtensions of the plugins of
+// a profile. All methods are no-ops when no plugin implements them, and for
+// pods of pod groups.
+type NominationExtensionsRunner interface {
+	// RunNominationExtensionsPrepareNomination calls PrepareNomination of all
+	// plugins and buffers the returned nomination data for pod on nodeName
+	// until AddNomination consumes it or done is called.
+	RunNominationExtensionsPrepareNomination(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) (done func())
+	// RunNominationExtensionsAddNomination calls AddNomination of all plugins,
+	// passing each plugin its pending nomination data for pod on nodeName (if
+	// any), and returns all emitted events.
+	RunNominationExtensionsAddNomination(ctx context.Context, pod *v1.Pod, nodeName string) []NominationEvent
+	// RunNominationExtensionsRemoveNomination calls RemoveNomination of all
+	// plugins and returns all emitted events.
+	RunNominationExtensionsRemoveNomination(ctx context.Context, pod *v1.Pod, nodeName string) []NominationEvent
 }
 
-// ScoreExtensions is an interface for Score extended functionality.
-type ScoreExtensions interface {
-	// NormalizeScore is called for all node scores produced by the same plugin's "Score"
-	// method. A successful run of NormalizeScore will update the scores list and return
-	// a success status.
-	NormalizeScore(ctx context.Context, state *CycleState, p *v1.Pod, scores NodeScoreList) *Status
+// VictimExtensions is an optional interface for plugins which manage
+// resources that preempted pods release asynchronously, after the pods are
+// gone, for example ResourceClaims which the resourceclaim controller
+// deallocates.
+//
+// Tracking victims is independent of nominations and of which pod preempted
+// them: the plugins only use it to keep pods from starting another
+// preemption while resources released by an earlier one are still being
+// reclaimed. Victims are not treated as removed in later scheduling cycles
+// or preemption simulations.
+//
+// The interface is internal to kube-scheduler and only used when the
+// DRAPreemption feature gate is enabled. It may change or move into the
+// framework before KEP-5690 graduates.
+type VictimExtensions interface {
+	fwk.Plugin
+	// AssumeVictim is called once the preemption of victim is under way: the
+	// API call which deletes it succeeded, it got rejected in memory, or its
+	// deletion had started already. Plugins track what the victim releases
+	// asynchronously until it got released. Victims whose preemption failed
+	// are not reported, so nothing needs to be undone. A preemptor which
+	// preempts asynchronously doesn't get scheduled again before
+	// AssumeVictim was called for its victims whose preemption is under way.
+	//
+	// It may be called concurrently, also after the scheduling cycle which
+	// selected the victim ended, and more than once for the same victim (for
+	// example, when a later preemption selects an already-terminating
+	// victim). Plugin implementations must therefore be idempotent.
+	//
+	// When it is called, the victim may be gone already (the delete call
+	// returned NotFound), and what it released asynchronously may have been
+	// released already, too. Plugins must therefore check the current state
+	// of those resources instead of only waiting for future informer events.
+	AssumeVictim(ctx context.Context, victim *v1.Pod)
+	// PodEligibleToPreempt reports whether pod may start another preemption,
+	// or whether resources released by an earlier preemption on
+	// nominatedNodeName are still being reclaimed. nominatedNodeName is the
+	// node the pod is currently nominated to, if any. If not eligible, the
+	// string explains why.
+	PodEligibleToPreempt(ctx context.Context, pod *v1.Pod, nominatedNodeName string) (bool, string)
 }
 
-// ScorePlugin is an interface that must be implemented by "Score" plugins to rank
-// nodes that passed the filtering phase.
-type ScorePlugin interface {
-	Plugin
-	// Score is called on each filtered node. It must return success and an integer
-	// indicating the rank of the node. All scoring plugins must return success or
-	// the pod will be rejected.
-	Score(ctx context.Context, state *CycleState, p *v1.Pod, nodeName string) (int64, *Status)
-
-	// ScoreExtensions returns a ScoreExtensions interface if it implements one, or nil if does not.
-	ScoreExtensions() ScoreExtensions
+// VictimExtensionsRunner runs the VictimExtensions of the plugins of a
+// profile. All methods are no-ops when no plugin implements them.
+type VictimExtensionsRunner interface {
+	// RunVictimExtensionsAssumeVictim calls AssumeVictim of all plugins.
+	RunVictimExtensionsAssumeVictim(ctx context.Context, victim *v1.Pod)
+	// RunVictimExtensionsPodEligibleToPreempt returns the result of the
+	// first plugin which reports that the pod is not eligible.
+	RunVictimExtensionsPodEligibleToPreempt(ctx context.Context, pod *v1.Pod, nominatedNodeName string) (bool, string)
 }
 
-// ReservePlugin is an interface for plugins with Reserve and Unreserve
-// methods. These are meant to update the state of the plugin. This concept
-// used to be called 'assume' in the original scheduler. These plugins should
-// return only Success or Error in Status.code. However, the scheduler accepts
-// other valid codes as well. Anything other than Success will lead to
-// rejection of the pod.
-type ReservePlugin interface {
-	Plugin
-	// Reserve is called by the scheduling framework when the scheduler cache is
-	// updated. If this method returns a failed Status, the scheduler will call
-	// the Unreserve method for all enabled ReservePlugins.
-	Reserve(ctx context.Context, state *CycleState, p *v1.Pod, nodeName string) *Status
-	// Unreserve is called by the scheduling framework when a reserved pod was
-	// rejected, an error occurred during reservation of subsequent plugins, or
-	// in a later phase. The Unreserve method implementation must be idempotent
-	// and may be called by the scheduler even if the corresponding Reserve
-	// method for the same plugin was not called.
-	Unreserve(ctx context.Context, state *CycleState, p *v1.Pod, nodeName string)
+// NominatedNodeNameGetter provides the nominated node of a pod as the
+// PodNominator knows it. The scheduling queue implements it as the
+// PodNominator of kube-scheduler, and Framework implements it by delegating
+// to its PodNominator.
+//
+// The interface is internal to kube-scheduler.
+type NominatedNodeNameGetter interface {
+	// NominatedNodeName returns the node that pod is nominated to. If the
+	// DRAPreemption feature gate is enabled and pod is not a pod of a pod
+	// group, it returns the nomination in the PodNominator, which the
+	// scheduler sets or clears before it patches the pod. Otherwise it
+	// returns pod.Status.NominatedNodeName.
+	NominatedNodeName(pod *v1.Pod) string
+	// TracksNominationInMemory reports whether the PodNominator tracks the
+	// nomination of pod in memory: the DRAPreemption feature gate is enabled
+	// and pod is not a pod of a pod group. For such a pod, the scheduling
+	// queue requeues the pods blocked by the nomination when it ends, and the
+	// nomination of the assumed pod is kept until Reserve and Permit succeed.
+	TracksNominationInMemory(pod *v1.Pod) bool
 }
 
-// PreBindPlugin is an interface that must be implemented by "PreBind" plugins.
-// These plugins are called before a pod being scheduled.
-type PreBindPlugin interface {
-	Plugin
-	// PreBind is called before binding a pod. All prebind plugins must return
-	// success or the pod will be rejected and won't be sent for binding.
-	PreBind(ctx context.Context, state *CycleState, p *v1.Pod, nodeName string) *Status
-}
-
-// PostBindPlugin is an interface that must be implemented by "PostBind" plugins.
-// These plugins are called after a pod is successfully bound to a node.
-type PostBindPlugin interface {
-	Plugin
-	// PostBind is called after a pod is successfully bound. These plugins are
-	// informational. A common application of this extension point is for cleaning
-	// up. If a plugin needs to clean-up its state after a pod is scheduled and
-	// bound, PostBind is the extension point that it should register.
-	PostBind(ctx context.Context, state *CycleState, p *v1.Pod, nodeName string)
-}
-
-// PermitPlugin is an interface that must be implemented by "Permit" plugins.
-// These plugins are called before a pod is bound to a node.
-type PermitPlugin interface {
-	Plugin
-	// Permit is called before binding a pod (and before prebind plugins). Permit
-	// plugins are used to prevent or delay the binding of a Pod. A permit plugin
-	// must return success or wait with timeout duration, or the pod will be rejected.
-	// The pod will also be rejected if the wait timeout or the pod is rejected while
-	// waiting. Note that if the plugin returns "wait", the framework will wait only
-	// after running the remaining plugins given that no other plugin rejects the pod.
-	Permit(ctx context.Context, state *CycleState, p *v1.Pod, nodeName string) (*Status, time.Duration)
-}
-
-// BindPlugin is an interface that must be implemented by "Bind" plugins. Bind
-// plugins are used to bind a pod to a Node.
-type BindPlugin interface {
-	Plugin
-	// Bind plugins will not be called until all pre-bind plugins have completed. Each
-	// bind plugin is called in the configured order. A bind plugin may choose whether
-	// or not to handle the given Pod. If a bind plugin chooses to handle a Pod, the
-	// remaining bind plugins are skipped. When a bind plugin does not handle a pod,
-	// it must return Skip in its Status code. If a bind plugin returns an Error, the
-	// pod is rejected and will not be bound.
-	Bind(ctx context.Context, state *CycleState, p *v1.Pod, nodeName string) *Status
+// NodeRankInvalidator is implemented by the handle that the framework passes to plugins.
+// It lets a plugin report that the order returned by a RankNodesPlugin no longer holds,
+// typically from Reserve or Unreserve, where the state that the ranks are derived from changes.
+// The framework then stops reusing the results it cached for that order.
+type NodeRankInvalidator interface {
+	// InvalidateNodeRanks reports that node ranks may have changed. A plugin doesn't need to
+	// report a change that Reserve makes to the rank of the node it reserves, and of no other
+	// node: opportunistic batching evaluates the node of the last scheduled pod again anyway.
+	// It is safe for concurrent use.
+	InvalidateNodeRanks()
 }
 
 // Framework manages the set of plugins in use by the scheduling framework.
 // Configured plugins are called at specified points in a scheduling context.
 type Framework interface {
-	Handle
+	fwk.Handle
+	NominatedNodeNameGetter
+	NominationExtensionsRunner
+	VictimExtensionsRunner
+	NodeRankInvalidator
+
+	// PreEnqueuePlugins returns the registered preEnqueue plugins.
+	PreEnqueuePlugins() []fwk.PreEnqueuePlugin
+
+	// EnqueueExtensions returns the registered Enqueue extensions.
+	EnqueueExtensions() []fwk.EnqueueExtensions
+
 	// QueueSortFunc returns the function to sort pods in scheduling queue
-	QueueSortFunc() LessFunc
+	QueueSortFunc() fwk.LessFunc
+
+	// SignPod creates a scheduling signature for a given pod, if possible. Two pods with the same signature
+	// should get the same feasibility and scores for any given set of nodes even after one of them gets assigned. If some plugins
+	// are unable to create a signature, the pod may be "unsignable" which disables results caching
+	// and gang scheduling optimizations.
+	// See https://github.com/kubernetes/enhancements/tree/master/keps/sig-scheduling/5598-opportunistic-batching
+	SignPod(ctx context.Context, pod *v1.Pod) fwk.PodSignature
+
+	// RunRankNodesPlugins runs the set of configured RankNodes plugins.
+	// It returns the ranked nodes from the first plugin that returns a Success status,
+	// or a non-success Status if any plugin returns a status other than Success or Skip.
+	// If no plugin ranks the nodes (e.g., all return Skip or none are configured),
+	// it returns a nil slice and a nil Status.
+	RunRankNodesPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) ([]NodeWithRank, *fwk.Status)
 
 	// RunPreFilterPlugins runs the set of configured PreFilter plugins. It returns
-	// *Status and its code is set to non-success if any of the plugins returns
+	// *fwk.Status and its code is set to non-success if any of the plugins returns
 	// anything but Success. If a non-success status is returned, then the scheduling
 	// cycle is aborted.
-	RunPreFilterPlugins(ctx context.Context, state *CycleState, pod *v1.Pod) *Status
-
-	// RunFilterPlugins runs the set of configured Filter plugins for pod on
-	// the given node. Note that for the node being evaluated, the passed nodeInfo
-	// reference could be different from the one in NodeInfoSnapshot map (e.g., pods
-	// considered to be running on the node could be different). For example, during
-	// preemption, we may pass a copy of the original nodeInfo object that has some pods
-	// removed from it to evaluate the possibility of preempting them to
-	// schedule the target pod.
-	RunFilterPlugins(ctx context.Context, state *CycleState, pod *v1.Pod, nodeInfo *NodeInfo) PluginToStatus
+	// It also returns a PreFilterResult, which may influence what or how many nodes to
+	// evaluate downstream.
+	// The third returns value contains PreFilter plugin that rejected some or all Nodes with PreFilterResult.
+	// But, note that it doesn't contain any plugin when a plugin rejects this Pod with non-success status,
+	// not with PreFilterResult.
+	RunPreFilterPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (*fwk.PreFilterResult, *fwk.Status, sets.Set[string])
 
 	// RunPostFilterPlugins runs the set of configured PostFilter plugins.
 	// PostFilter plugins can either be informational, in which case should be configured
 	// to execute first and return Unschedulable status, or ones that try to change the
 	// cluster state to make the pod potentially schedulable in a future scheduling cycle.
-	RunPostFilterPlugins(ctx context.Context, state *CycleState, pod *v1.Pod, filteredNodeStatusMap NodeToStatusMap) (*PostFilterResult, *Status)
+	RunPostFilterPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, filteredNodeStatusMap fwk.NodeToStatusReader) (*fwk.PostFilterResult, *fwk.Status)
 
-	// RunPreFilterExtensionAddPod calls the AddPod interface for the set of configured
-	// PreFilter plugins. It returns directly if any of the plugins return any
-	// status other than Success.
-	RunPreFilterExtensionAddPod(ctx context.Context, state *CycleState, podToSchedule *v1.Pod, podInfoToAdd *PodInfo, nodeInfo *NodeInfo) *Status
+	// GetNodeHint returns a "node hint" for a given pod. A node hint is the name of a node provided by the batching code when information
+	// from the previous scheduling cycle can be reused for this cycle.
+	// If the batching code cannot provide a hint, the function returns "".
+	// See git.k8s.io/enhancements/keps/sig-scheduling/5598-opportunistic-batching
+	GetNodeHint(ctx context.Context, pod *v1.Pod, signature fwk.PodSignature, state fwk.CycleState, cycleCount int64) string
 
-	// RunPreFilterExtensionRemovePod calls the RemovePod interface for the set of configured
-	// PreFilter plugins. It returns directly if any of the plugins return any
-	// status other than Success.
-	RunPreFilterExtensionRemovePod(ctx context.Context, state *CycleState, podToSchedule *v1.Pod, podInfoToRemove *PodInfo, nodeInfo *NodeInfo) *Status
+	// StoreScheduleResults stores the results after we have sorted and filtered nodes.
+	StoreScheduleResults(ctx context.Context, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes SortedScoredNodes, cycleCount int64)
 
-	// RunPreScorePlugins runs the set of configured PreScore plugins. If any
-	// of these plugins returns any status other than "Success", the given pod is rejected.
-	RunPreScorePlugins(ctx context.Context, state *CycleState, pod *v1.Pod, nodes []*v1.Node) *Status
+	// IsBatchingDisabled reports whether opportunistic batching is currently disabled on the framework.
+	IsBatchingDisabled() bool
 
-	// RunScorePlugins runs the set of configured Score plugins. It returns a map that
-	// stores for each Score plugin name the corresponding NodeScoreList(s).
-	// It also returns *Status, which is set to non-success if any of the plugins returns
-	// a non-success status.
-	RunScorePlugins(ctx context.Context, state *CycleState, pod *v1.Pod, nodes []*v1.Node) (PluginToNodeScores, *Status)
+	// SetBatchingDisabled disables or re-enables opportunistic batching on the framework.
+	SetBatchingDisabled(disabled bool)
+
+	// FlushBatch drops any cached batching state without counting a cache flush metric,
+	// for when the caller switches to scheduling pods against another view of the cluster
+	// (such as a narrowed placement) or reverts tentative reservations from a failed evaluation.
+	FlushBatch()
+
+	// RunRawScorePlugins runs only the Score() phase of each active scoring plugin for a single node,
+	// without NormalizeScore or weighting and returns pre-NormalizeScore values.
+	RunRawScorePlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status)
+
+	// NormalizeScores runs NormalizeScore() and applies weights for the given nodes, using
+	// their RawScores as input. It updates Scores and TotalScore in-place on each NodePluginScores.
+	NormalizeScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, scores []fwk.NodePluginScores) *fwk.Status
+
+	// RunPlacementGeneratePlugins runs the set of configured PlacementGenerate plugins.
+	// It returns the combined list of generated Placements.
+	RunPlacementGeneratePlugins(ctx context.Context, state fwk.PodGroupCycleState, podGroup fwk.PodGroupInfo, nodes []fwk.NodeInfo) ([]*fwk.Placement, *fwk.Status)
 
 	// RunPreBindPlugins runs the set of configured PreBind plugins. It returns
-	// *Status and its code is set to non-success if any of the plugins returns
+	// *fwk.Status and its code is set to non-success if any of the plugins returns
 	// anything but Success. If the Status code is "Unschedulable", it is
 	// considered as a scheduling check failure, otherwise, it is considered as an
 	// internal error. In either case the pod is not going to be bound.
-	RunPreBindPlugins(ctx context.Context, state *CycleState, pod *v1.Pod, nodeName string) *Status
+	RunPreBindPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status
+
+	// RunPreBindPreFlights runs the set of configured PreBindPreFlight functions from PreBind plugins.
+	// It returns immediately if any of the plugins returns a non-skip status.
+	RunPreBindPreFlights(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status
 
 	// RunPostBindPlugins runs the set of configured PostBind plugins.
-	RunPostBindPlugins(ctx context.Context, state *CycleState, pod *v1.Pod, nodeName string)
-
-	// RunReservePluginsReserve runs the Reserve method of the set of
-	// configured Reserve plugins. If any of these calls returns an error, it
-	// does not continue running the remaining ones and returns the error. In
-	// such case, pod will not be scheduled.
-	RunReservePluginsReserve(ctx context.Context, state *CycleState, pod *v1.Pod, nodeName string) *Status
-
-	// RunReservePluginsUnreserve runs the Unreserve method of the set of
-	// configured Reserve plugins.
-	RunReservePluginsUnreserve(ctx context.Context, state *CycleState, pod *v1.Pod, nodeName string)
+	RunPostBindPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string)
 
 	// RunPermitPlugins runs the set of configured Permit plugins. If any of these
 	// plugins returns a status other than "Success" or "Wait", it does not continue
 	// running the remaining plugins and returns an error. Otherwise, if any of the
-	// plugins returns "Wait", then this function will create and add waiting pod
-	// to a map of currently waiting pods and return status with "Wait" code.
+	// plugins returns "Wait", then this function will construct the pluginsWaitTime and return status with "Wait" code.
+	// This function itself will NOT create a waiting pod object and the caller should call AddWaitingPod method to do this.
+	RunPermitPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) (pluginsWaitTime map[string]time.Duration, status *fwk.Status)
+
+	// RunPlacementFeasiblePlugins runs the set of configured PlacementFeasible plugins.
+	// The only other valid statuses are Wait and Unschedulable.
+	// If any plugin returns invalid status, the result will be Error and the remaining plugins won't be invoked.
+	// Otherwise, if at least 1 plugin returns Unschedulable, the remaining plugins won't be invoked and the result will be Unschedulable. The placement will remain eligible for preemption.
+	// Otherwise, if at least 1 plugin returns Wait, the remaining plugins will be invoked and the result will be Wait.
+	RunPlacementFeasiblePlugins(ctx context.Context, placementCycleState fwk.PlacementCycleState, podGroupInfo fwk.PodGroupInfo, placementProgress fwk.PlacementProgress) *fwk.Status
+
+	// AddWaitingPod creates a waiting pod instance and adds it to the framework.
+	// It takes the pluginsWaitTime map returned by the RunPermitPlugins.
 	// Pod will remain waiting pod for the minimum duration returned by the Permit plugins.
-	RunPermitPlugins(ctx context.Context, state *CycleState, pod *v1.Pod, nodeName string) *Status
+	// This method should only be called when RunPermitPlugins returns a Wait status and WaitOnPermit is expected to execute soon.
+	AddWaitingPod(pod *v1.Pod, pluginsWaitTime map[string]time.Duration)
+
+	// WillWaitOnPermit returns whether this pod will wait on permit by checking if the pod is a waiting pod.
+	WillWaitOnPermit(ctx context.Context, pod *v1.Pod) bool
 
 	// WaitOnPermit will block, if the pod is a waiting pod, until the waiting pod is rejected or allowed.
-	WaitOnPermit(ctx context.Context, pod *v1.Pod) *Status
+	WaitOnPermit(ctx context.Context, pod *v1.Pod) *fwk.Status
 
 	// RunBindPlugins runs the set of configured Bind plugins. A Bind plugin may choose
 	// whether or not to handle the given Pod. If a Bind plugin chooses to skip the
 	// binding, it should return code=5("skip") status. Otherwise, it should return "Error"
 	// or "Success". If none of the plugins handled binding, RunBindPlugins returns
 	// code=5("skip") status.
-	RunBindPlugins(ctx context.Context, state *CycleState, pod *v1.Pod, nodeName string) *Status
+	RunBindPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status
+
+	// RunPlacementScorePlugins runs the set of configured placement scoring plugins.
+	// It returns a list that stores scores from each plugin and total score for each Placement.
+	// It also returns *Status, which is set to non-success if any of the plugins returns
+	// a non-success status.
+	// Each PlacementCycleState is passed to ScorePlacement for the PodGroupAssignments at the same index.
+	RunPlacementScorePlugins(ctx context.Context, state fwk.PodGroupCycleState, podGroupInfo fwk.PodGroupInfo, placements []*fwk.PodGroupAssignments, placementStates []fwk.PlacementCycleState) (ns []fwk.PlacementPluginScores, status *fwk.Status)
+
+	// RunPodGroupPostFilterPlugins runs the set of configured PodGroupPostFilter plugins.
+	RunPodGroupPostFilterPlugins(ctx context.Context, state *CycleState, podGroupInfo fwk.PodGroupInfo, pgSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status)
 
 	// HasFilterPlugins returns true if at least one Filter plugin is defined.
 	HasFilterPlugins() bool
@@ -552,87 +537,44 @@ type Framework interface {
 	// HasScorePlugins returns true if at least one Score plugin is defined.
 	HasScorePlugins() bool
 
+	// HasPlacementScorePlugins returns true if at least one PlacementScore plugin is defined.
+	HasPlacementScorePlugins() bool
+
+	// PodGroupPostFilterPlugins returns registered PodGroupPostFilter plugins.
+	PodGroupPostFilterPlugins() []fwk.PodGroupPostFilterPlugin
+
 	// ListPlugins returns a map of extension point name to list of configured Plugins.
-	ListPlugins() map[string][]config.Plugin
+	ListPlugins() *config.Plugins
 
-	// ProfileName returns the profile name associated to this framework.
-	ProfileName() string
+	// PercentageOfNodesToScore returns percentageOfNodesToScore associated to a profile.
+	PercentageOfNodesToScore() *int32
+
+	// PercentageOfPlacementsToScore returns percentageOfPlacementsToScore associated to a profile.
+	PercentageOfPlacementsToScore() *int32
+
+	// SetPodNominator sets the PodNominator
+	SetPodNominator(nominator fwk.PodNominator)
+	// SetPodActivator sets the PodActivator
+	SetPodActivator(activator fwk.PodActivator)
+	// SetAPICacher sets the APICacher
+	SetAPICacher(apiCacher fwk.APICacher)
+
+	// Close calls Close method of each plugin.
+	Close() error
 }
 
-// Handle provides data and some tools that plugins can use. It is
-// passed to the plugin factories at the time of plugin initialization. Plugins
-// must store and use this handle to call framework functions.
-type Handle interface {
-	// PodNominator abstracts operations to maintain nominated Pods.
-	PodNominator
-	// PluginsRunner abstracts operations to run some plugins.
-	PluginsRunner
-	// SnapshotSharedLister returns listers from the latest NodeInfo Snapshot. The snapshot
-	// is taken at the beginning of a scheduling cycle and remains unchanged until
-	// a pod finishes "Permit" point. There is no guarantee that the information
-	// remains unchanged in the binding phase of scheduling, so plugins in the binding
-	// cycle (pre-bind/bind/post-bind/un-reserve plugin) should not use it,
-	// otherwise a concurrent read/write error might occur, they should use scheduler
-	// cache instead.
-	SnapshotSharedLister() SharedLister
-
-	// IterateOverWaitingPods acquires a read lock and iterates over the WaitingPods map.
-	IterateOverWaitingPods(callback func(WaitingPod))
-
-	// GetWaitingPod returns a waiting pod given its UID.
-	GetWaitingPod(uid types.UID) WaitingPod
-
-	// RejectWaitingPod rejects a waiting pod given its UID.
-	RejectWaitingPod(uid types.UID)
-
-	// ClientSet returns a kubernetes clientSet.
-	ClientSet() clientset.Interface
-
-	// EventRecorder returns an event recorder.
-	EventRecorder() events.EventRecorder
-
-	SharedInformerFactory() informers.SharedInformerFactory
-
-	// RunFilterPluginsWithNominatedPods runs the set of configured filter plugins for nominated pod on the given node.
-	RunFilterPluginsWithNominatedPods(ctx context.Context, state *CycleState, pod *v1.Pod, info *NodeInfo) *Status
-
-	// Extenders returns registered scheduler extenders.
-	Extenders() []Extender
-
-	// Parallelizer returns a parallelizer holding parallelism for scheduler.
-	Parallelizer() parallelize.Parallelizer
+func NewPostFilterResultWithNominatedNode(name string) *fwk.PostFilterResult {
+	return &fwk.PostFilterResult{
+		NominatingInfo: &fwk.NominatingInfo{
+			NominatedNodeName: name,
+			NominatingMode:    fwk.ModeOverride,
+		},
+	}
 }
 
-// PostFilterResult wraps needed info for scheduler framework to act upon PostFilter phase.
-type PostFilterResult struct {
-	NominatedNodeName string
-}
-
-// PodNominator abstracts operations to maintain nominated Pods.
-type PodNominator interface {
-	// AddNominatedPod adds the given pod to the nominated pod map or
-	// updates it if it already exists.
-	AddNominatedPod(pod *PodInfo, nodeName string)
-	// DeleteNominatedPodIfExists deletes nominatedPod from internal cache. It's a no-op if it doesn't exist.
-	DeleteNominatedPodIfExists(pod *v1.Pod)
-	// UpdateNominatedPod updates the <oldPod> with <newPod>.
-	UpdateNominatedPod(oldPod *v1.Pod, newPodInfo *PodInfo)
-	// NominatedPodsForNode returns nominatedPods on the given node.
-	NominatedPodsForNode(nodeName string) []*PodInfo
-}
-
-// PluginsRunner abstracts operations to run some plugins.
-// This is used by preemption PostFilter plugins when evaluating the feasibility of
-// scheduling the pod on nodes when certain running pods get evicted.
-type PluginsRunner interface {
-	// RunPreScorePlugins runs the set of configured PreScore plugins for pod on the given nodes
-	RunPreScorePlugins(context.Context, *CycleState, *v1.Pod, []*v1.Node) *Status
-	// RunScorePlugins runs the set of configured Score plugins for pod on the given nodes
-	RunScorePlugins(context.Context, *CycleState, *v1.Pod, []*v1.Node) (PluginToNodeScores, *Status)
-	// RunFilterPlugins runs the set of configured filter plugins for pod on the given node.
-	RunFilterPlugins(context.Context, *CycleState, *v1.Pod, *NodeInfo) PluginToStatus
-	// RunPreFilterExtensionAddPod calls the AddPod interface for the set of configured PreFilter plugins.
-	RunPreFilterExtensionAddPod(ctx context.Context, state *CycleState, podToSchedule *v1.Pod, podInfoToAdd *PodInfo, nodeInfo *NodeInfo) *Status
-	// RunPreFilterExtensionRemovePod calls the RemovePod interface for the set of configured PreFilter plugins.
-	RunPreFilterExtensionRemovePod(ctx context.Context, state *CycleState, podToSchedule *v1.Pod, podInfoToRemove *PodInfo, nodeInfo *NodeInfo) *Status
+// IsRelevantForPodResize reports whether the plugin runs for a pod with a deferred resize:
+// only plugins that implement fwk.RelevancePlugin and return true do.
+func IsRelevantForPodResize(pl fwk.Plugin) bool {
+	rp, ok := pl.(fwk.RelevancePlugin)
+	return ok && rp.IsRelevantForPodResize()
 }

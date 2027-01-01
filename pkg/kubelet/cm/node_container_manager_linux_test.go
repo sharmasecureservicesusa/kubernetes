@@ -1,4 +1,4 @@
-// +build linux
+//go:build linux
 
 /*
 Copyright 2017 The Kubernetes Authors.
@@ -22,7 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"k8s.io/api/core/v1"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	evictionapi "k8s.io/kubernetes/pkg/kubelet/eviction/api"
 )
@@ -85,6 +85,18 @@ func TestNodeAllocatableReservationForScheduling(t *testing.T) {
 			systemReserved: getResourceList("", "50Mi"),
 			capacity:       getResourceList("10", ""),
 			expected:       getResourceList("", "150Mi"),
+		},
+		{
+			kubeReserved:   hugepagesResourceList("100m", "100Mi", "4Mi"),
+			systemReserved: hugepagesResourceList("50m", "50Mi", "6Mi"),
+			capacity:       hugepagesResourceList("10", "10Gi", "256Mi"),
+			expected:       hugepagesResourceList("150m", "150Mi", "10Mi"),
+		},
+		{
+			kubeReserved:   getResourceList("100m", "100Mi"),
+			systemReserved: hugepagesResourceList("50m", "50Mi", "8Mi"),
+			capacity:       hugepagesResourceList("10", "10Gi", "256Mi"),
+			expected:       hugepagesResourceList("150m", "150Mi", "8Mi"),
 		},
 	}
 	for idx, tc := range cpuMemCases {
@@ -231,6 +243,18 @@ func TestNodeAllocatableForEnforcement(t *testing.T) {
 			capacity:       getResourceList("10", ""),
 			expected:       getResourceList("10", ""),
 		},
+		{
+			kubeReserved:   hugepagesResourceList("100m", "100Mi", "4Mi"),
+			systemReserved: hugepagesResourceList("50m", "50Mi", "6Mi"),
+			capacity:       hugepagesResourceList("10", "10Gi", "256Mi"),
+			expected:       hugepagesResourceList("9850m", "10090Mi", "246Mi"),
+		},
+		{
+			kubeReserved:   getResourceList("100m", "100Mi"),
+			systemReserved: getResourceList("50m", "50Mi"),
+			capacity:       hugepagesResourceList("10", "10Gi", "256Mi"),
+			expected:       hugepagesResourceList("9850m", "10090Mi", "256Mi"),
+		},
 	}
 	for idx, tc := range testCases {
 		nc := NodeConfig{
@@ -250,7 +274,7 @@ func TestNodeAllocatableForEnforcement(t *testing.T) {
 			NodeConfig: nc,
 			capacity:   tc.capacity,
 		}
-		for k, v := range cm.getNodeAllocatableAbsolute() {
+		for k, v := range cm.GetNodeAllocatableAbsolute() {
 			expected, exists := tc.expected[k]
 			assert.True(t, exists)
 			assert.Equal(t, expected.MilliValue(), v.MilliValue(), "test case %d failed for resource %q", idx+1, k)
@@ -316,6 +340,17 @@ func TestNodeAllocatableInputValidation(t *testing.T) {
 				Quantity: &highMemoryEvictionThreshold,
 			},
 			capacity:             getResourceList("10", "11Gi"),
+			invalidConfiguration: true,
+		},
+		{
+			kubeReserved:   hugepagesResourceList("100m", "100Mi", "128Mi"),
+			systemReserved: getResourceList("50m", "50Mi"),
+			capacity:       hugepagesResourceList("10", "10Gi", "256Mi"),
+		},
+		{
+			kubeReserved:         getResourceList("50m", "50Mi"),
+			systemReserved:       hugepagesResourceList("100m", "100Mi", "128Mi"),
+			capacity:             hugepagesResourceList("10", "10Gi", "64Mi"),
 			invalidConfiguration: true,
 		},
 	}
@@ -399,4 +434,140 @@ func getEphemeralStorageResourceList(storage string) v1.ResourceList {
 		res[v1.ResourceEphemeralStorage] = resource.MustParse(storage)
 	}
 	return res
+}
+
+func TestNodeRefFromNode(t *testing.T) {
+	testCases := []struct {
+		name     string
+		nodeName string
+		expected *v1.ObjectReference
+	}{
+		{
+			name:     "normal node name",
+			nodeName: "test-node",
+			expected: &v1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Node",
+				Name:       "test-node",
+				Namespace:  "",
+			},
+		},
+		{
+			name:     "empty node name",
+			nodeName: "",
+			expected: &v1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Node",
+				Name:       "",
+				UID:        "",
+				Namespace:  "",
+			},
+		},
+		{
+			name:     "node name with special characters",
+			nodeName: "test-node-123.domain.local",
+			expected: &v1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "Node",
+				Name:       "test-node-123.domain.local",
+				Namespace:  "",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			result := nodeRefFromNode(tc.nodeName)
+
+			assert.Equal(t, tc.expected, result, "test case %q failed", tc.name)
+		})
+	}
+}
+
+func TestGetCgroupConfig(t *testing.T) {
+	cases := []struct {
+		name                  string
+		resourceList          v1.ResourceList
+		compressibleResources bool
+		checks                func(*ResourceConfig, *testing.T)
+	}{
+		{
+			name:                  "Nil resource list",
+			resourceList:          nil,
+			compressibleResources: false,
+			checks: func(actual *ResourceConfig, t *testing.T) {
+				assert.Nil(t, actual)
+			},
+		},
+		{
+			name: "Compressible resources only",
+			resourceList: v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("100m"),
+				v1.ResourceMemory: resource.MustParse("200Mi"),
+			},
+			compressibleResources: true,
+			checks: func(actual *ResourceConfig, t *testing.T) {
+				assert.NotNil(t, actual.CPUShares)
+				assert.Nil(t, actual.Memory)
+				assert.Nil(t, actual.PidsLimit)
+				assert.Nil(t, actual.HugePageLimit)
+			},
+		},
+		{
+			name: "Memory only",
+			resourceList: v1.ResourceList{
+				v1.ResourceMemory: resource.MustParse("200Mi"),
+			},
+			compressibleResources: false,
+			checks: func(actual *ResourceConfig, t *testing.T) {
+				assert.NotNil(t, actual.Memory)
+				assert.Nil(t, actual.CPUShares)
+			},
+		},
+		{
+			name: "Memory and CPU without compressible resources",
+			resourceList: v1.ResourceList{
+				v1.ResourceCPU:    resource.MustParse("100m"),
+				v1.ResourceMemory: resource.MustParse("200Mi"),
+			},
+			compressibleResources: false,
+			checks: func(actual *ResourceConfig, t *testing.T) {
+				assert.NotNil(t, actual.Memory)
+				assert.NotNil(t, actual.CPUShares)
+			},
+		},
+		{
+			name: "Hugepages included in resource list",
+			resourceList: v1.ResourceList{
+				v1.ResourceCPU:                   resource.MustParse("100m"),
+				v1.ResourceMemory:                resource.MustParse("200Mi"),
+				v1.ResourceName("hugepages-2Mi"): resource.MustParse("64Mi"),
+			},
+			compressibleResources: false,
+			checks: func(actual *ResourceConfig, t *testing.T) {
+				assert.NotNil(t, actual.Memory)
+				assert.NotNil(t, actual.CPUShares)
+				assert.NotNil(t, actual.HugePageLimit, "HugePageLimit should be populated")
+				limit, ok := actual.HugePageLimit[2*1024*1024]
+				assert.True(t, ok, "expected entry for 2Mi page size")
+				assert.Equal(t, int64(64*1024*1024), limit)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			actual := getCgroupConfigInternal(tc.resourceList, tc.compressibleResources)
+			tc.checks(actual, t)
+		})
+	}
+}
+
+// hugepagesResourceList builds a ResourceList containing cpu, memory and hugepages-2Mi.
+func hugepagesResourceList(cpu, memory, hugepages2Mi string) v1.ResourceList {
+	rl := getResourceList(cpu, memory)
+	if hugepages2Mi != "" {
+		rl[v1.ResourceName("hugepages-2Mi")] = resource.MustParse(hugepages2Mi)
+	}
+	return rl
 }

@@ -2,15 +2,19 @@
 
 module k8s.io/mount-utils
 
-go 1.16
+go 1.26.0
+
+godebug default=go1.26
 
 require (
-	github.com/kr/text v0.2.0 // indirect
-	github.com/niemeyer/pretty v0.0.0-20200227124842-a10e7caefd8e // indirect
-	github.com/stretchr/testify v1.6.1
-	gopkg.in/check.v1 v1.0.0-20200227125254-8fa46927fb4f // indirect
-	k8s.io/klog/v2 v2.5.0
-	k8s.io/utils v0.0.0-20201110183641-67b214c5f920
+	github.com/moby/sys/mountinfo v0.8.0
+	github.com/stretchr/testify v1.12.1
+	golang.org/x/sys v0.50.0
+	k8s.io/klog/v2 v2.140.0
+	k8s.io/utils v0.0.0-20260626114624-be93311217bd
 )
 
-replace k8s.io/mount-utils => ../mount-utils
+require (
+	github.com/go-logr/logr v1.4.4 // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
+)

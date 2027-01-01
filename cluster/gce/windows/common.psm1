@@ -248,7 +248,7 @@ function Get-RemoteFile {
     $httpResponseMessage.Wait()
     if (-not $httpResponseMessage.IsCanceled) {
       # Check if the request was successful.
-      # 
+      #
       # DO NOT replace with EnsureSuccessStatusCode(), it prints the
       # OAuth2 bearer token.
       if (-not $httpResponseMessage.Result.IsSuccessStatusCode) {
@@ -295,7 +295,7 @@ function Check-StorageScope {
   While($true) {
     $data = Get-InstanceMetadata -Key "service-accounts/default/scopes"
     if ($data) {
-      return ($data -match "auth/devstorage")
+      return ($data -match "auth/devstorage") -or ($data -match "auth/cloud-platform")
     }
     Start-Sleep -Seconds 1
   }
@@ -646,17 +646,6 @@ function Test-IsTestCluster {
     return $true
   }
   return $false
-}
-
-# Returns true if this node uses a plugin to support authentication to the
-# master, e.g. for TPM-based authentication. $KubeEnv is a hash table
-# containing the kube-env metadata keys+values.
-function Test-NodeUsesAuthPlugin {
-  param (
-    [parameter(Mandatory=$true)] [hashtable]$KubeEnv
-  )
-
-  return $KubeEnv.Contains('EXEC_AUTH_PLUGIN_URL')
 }
 
 # Permanently adds a directory to the $env:PATH environment variable.

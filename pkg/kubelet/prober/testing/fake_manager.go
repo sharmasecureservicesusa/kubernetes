@@ -17,21 +17,29 @@ limitations under the License.
 package testing
 
 import (
+	"context"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 )
 
 // FakeManager simulates a prober.Manager for testing.
-type FakeManager struct{}
+type FakeManager struct {
+	kubecontainer.NoopContainerProbeLifecycle
+}
 
 // Unused methods below.
 
-// AddPod simulates adding a Pod.
-func (FakeManager) AddPod(_ *v1.Pod) {}
+// SyncPod simulates reconciling a Pod's probes.
+func (FakeManager) SyncPod(_ context.Context, _ *v1.Pod, _ *kubecontainer.PodStatus) {}
 
 // RemovePod simulates removing a Pod.
 func (FakeManager) RemovePod(_ *v1.Pod) {}
+
+// Simulated stopping liveness and startup probes.
+func (FakeManager) StopLivenessAndStartup(_ *v1.Pod) {}
 
 // CleanupPods simulates cleaning up Pods.
 func (FakeManager) CleanupPods(_ map[types.UID]sets.Empty) {}
@@ -40,7 +48,7 @@ func (FakeManager) CleanupPods(_ map[types.UID]sets.Empty) {}
 func (FakeManager) Start() {}
 
 // UpdatePodStatus simulates updating the Pod Status.
-func (FakeManager) UpdatePodStatus(_ types.UID, podStatus *v1.PodStatus) {
+func (FakeManager) UpdatePodStatus(_ context.Context, _ *v1.Pod, _ *v1.PodStatus, podStatus *v1.PodStatus) {
 	for i := range podStatus.ContainerStatuses {
 		podStatus.ContainerStatuses[i].Ready = true
 	}

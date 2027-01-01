@@ -19,8 +19,9 @@ package webhook
 import (
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	"k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/client-go/rest"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -63,6 +64,30 @@ func TestAuthenticationDetection(t *testing.T) {
 				},
 			},
 			expected: rest.Config{BearerToken: "foo"},
+		},
+		{
+			name:       "match with impersonation",
+			serverName: "foo.com",
+			kubeconfig: clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"foo.com": {
+						Token:                "foo",
+						Impersonate:          "user-a",
+						ImpersonateUID:       "user-a-uid-1111",
+						ImpersonateGroups:    []string{"user-a-group1", "user-a-group2"},
+						ImpersonateUserExtra: map[string][]string{"foo": {"bar", "baz", "etc"}},
+					},
+				},
+			},
+			expected: rest.Config{
+				BearerToken: "foo",
+				Impersonate: rest.ImpersonationConfig{
+					UserName: "user-a",
+					UID:      "user-a-uid-1111",
+					Groups:   []string{"user-a-group1", "user-a-group2"},
+					Extra:    map[string][]string{"foo": {"bar", "baz", "etc"}},
+				},
+			},
 		},
 		{
 			name:       "partial star match",
@@ -193,6 +218,92 @@ func TestAuthenticationDetection(t *testing.T) {
 			},
 			expected: rest.Config{BearerToken: "fallback"},
 		},
+		{
+			name:       "wildcard match ipv4 with non-default port",
+			serverName: "1.2.3.4:8443",
+			kubeconfig: clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"1.2.3.4":      {Token: "exact-without-port"},
+					"*.2.3.4:8443": {Token: "first-with-port"},
+					"*.2.3.4":      {Token: "first-without-port"},
+					"*.3.4":        {Token: "second-without-port"},
+					"*.4":          {Token: "third-without-port"},
+					"*":            {Token: "fallback"},
+				},
+			},
+			expected: rest.Config{BearerToken: "first-with-port"},
+		},
+		{
+			name:       "wildcard match ipv4 with default port",
+			serverName: "1.2.3.4:443",
+			kubeconfig: clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"*.2.3.4": {Token: "first-without-port"},
+					"*.3.4":   {Token: "second-without-port"},
+					"*.4":     {Token: "third-without-port"},
+					"*":       {Token: "fallback"},
+				},
+			},
+			expected: rest.Config{BearerToken: "first-without-port"},
+		},
+		{
+			name:       "no wildcard match ipv6 with non-default port",
+			serverName: "[::ffff:1.2.3.4]:8443",
+			kubeconfig: clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"::ffff:1.2.3.4": {Token: "exact-without-port"},
+					"*.2.3.4:8443":   {Token: "first-with-port"},
+					"*.2.3.4":        {Token: "first-without-port"},
+					"*.3.4":          {Token: "second-without-port"},
+					"*.4":            {Token: "third-without-port"},
+					"*":              {Token: "fallback"},
+				},
+			},
+			expected: rest.Config{BearerToken: "fallback"},
+		},
+		{
+			name:       "no wildcard match ipv6 with default port",
+			serverName: "[::ffff:1.2.3.4]:443",
+			kubeconfig: clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"*.2.3.4": {Token: "first-without-port"},
+					"*.3.4":   {Token: "second-without-port"},
+					"*.4":     {Token: "third-without-port"},
+					"*":       {Token: "fallback"},
+				},
+			},
+			expected: rest.Config{BearerToken: "fallback"},
+		},
+		{
+			name:       "explicit wildcard match ipv6 with non-default port",
+			serverName: "[::ffff:1.2.3.4]:8443",
+			kubeconfig: clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"::ffff:1.2.3.4": {Token: "exact-without-port"},
+					"*.2.3.4]:8443":  {Token: "first-with-port-with-bracket"},
+					"*.2.3.4:8443":   {Token: "first-with-port"},
+					"*.2.3.4":        {Token: "first-without-port"},
+					"*.3.4":          {Token: "second-without-port"},
+					"*.4":            {Token: "third-without-port"},
+					"*":              {Token: "fallback"},
+				},
+			},
+			expected: rest.Config{BearerToken: "first-with-port-with-bracket"},
+		},
+		{
+			name:       "explicit wildcard match ipv6 with default port",
+			serverName: "[::ffff:1.2.3.4]:443",
+			kubeconfig: clientcmdapi.Config{
+				AuthInfos: map[string]*clientcmdapi.AuthInfo{
+					"*.2.3.4":  {Token: "first-without-port"},
+					"*.2.3.4]": {Token: "first-without-port-with-bracket"},
+					"*.3.4":    {Token: "second-without-port"},
+					"*.4":      {Token: "third-without-port"},
+					"*":        {Token: "fallback"},
+				},
+			},
+			expected: rest.Config{BearerToken: "first-without-port-with-bracket"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -206,7 +317,7 @@ func TestAuthenticationDetection(t *testing.T) {
 			actual.Timeout = 0
 
 			if !equality.Semantic.DeepEqual(*actual, tc.expected) {
-				t.Errorf("%v", diff.ObjectReflectDiff(tc.expected, *actual))
+				t.Errorf("%v", cmp.Diff(tc.expected, *actual))
 			}
 		})
 	}

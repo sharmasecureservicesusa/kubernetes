@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -30,12 +29,15 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
-	utilclock "k8s.io/apimachinery/pkg/util/clock"
+	"k8s.io/apimachinery/pkg/util/sets"
 	auditinternal "k8s.io/apiserver/pkg/apis/audit"
+	"k8s.io/apiserver/pkg/audit"
 	"k8s.io/apiserver/pkg/audit/policy"
 	"k8s.io/apiserver/pkg/endpoints/request"
+	testingclock "k8s.io/utils/clock/testing"
 )
 
 func TestParseTimeout(t *testing.T) {
@@ -70,7 +72,8 @@ func TestParseTimeout(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			request, err := http.NewRequest(http.MethodGet, test.url, nil)
+			ctx := t.Context()
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, test.url, nil)
 			if err != nil {
 				t.Fatalf("failed to create new http request - %v", err)
 			}
@@ -177,8 +180,8 @@ func TestWithRequestDeadline(t *testing.T) {
 			})
 
 			fakeSink := &fakeAuditSink{}
-			fakeChecker := policy.FakeChecker(auditinternal.LevelRequestResponse, nil)
-			withDeadline := WithRequestDeadline(handler, fakeSink, fakeChecker,
+			fakeRuleEvaluator := policy.NewFakePolicyRuleEvaluator(auditinternal.LevelRequestResponse, nil)
+			withDeadline := WithRequestDeadline(handler, fakeSink, fakeRuleEvaluator,
 				func(_ *http.Request, _ *request.RequestInfo) bool { return test.longRunning },
 				newSerializer(), requestTimeoutMaximum)
 			withDeadline = WithRequestInfo(withDeadline, &fakeRequestResolver{})
@@ -227,11 +230,11 @@ func TestWithRequestDeadlineWithClock(t *testing.T) {
 	// if the deadline filter uses the clock instead of using the request started timestamp from the context
 	// then we will see a request deadline of about a minute.
 	receivedTimestampExpected := time.Now().Add(time.Minute)
-	fakeClock := utilclock.NewFakeClock(receivedTimestampExpected)
+	fakeClock := testingclock.NewFakeClock(receivedTimestampExpected)
 
 	fakeSink := &fakeAuditSink{}
-	fakeChecker := policy.FakeChecker(auditinternal.LevelRequestResponse, nil)
-	withDeadline := withRequestDeadline(handler, fakeSink, fakeChecker,
+	fakeRuleEvaluator := policy.NewFakePolicyRuleEvaluator(auditinternal.LevelRequestResponse, nil)
+	withDeadline := withRequestDeadline(handler, fakeSink, fakeRuleEvaluator,
 		func(_ *http.Request, _ *request.RequestInfo) bool { return false }, newSerializer(), time.Minute, fakeClock)
 	withDeadline = WithRequestInfo(withDeadline, &fakeRequestResolver{})
 
@@ -252,15 +255,15 @@ func TestWithRequestDeadlineWithClock(t *testing.T) {
 	}
 }
 
-func TestWithRequestDeadlineWithFailedRequestIsAudited(t *testing.T) {
+func TestWithRequestDeadlineWithInvalidTimeoutIsAudited(t *testing.T) {
 	var handlerInvoked bool
 	handler := http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
 		handlerInvoked = true
 	})
 
 	fakeSink := &fakeAuditSink{}
-	fakeChecker := policy.FakeChecker(auditinternal.LevelRequestResponse, nil)
-	withDeadline := WithRequestDeadline(handler, fakeSink, fakeChecker,
+	fakeRuleEvaluator := policy.NewFakePolicyRuleEvaluator(auditinternal.LevelRequestResponse, nil)
+	withDeadline := WithRequestDeadline(handler, fakeSink, fakeRuleEvaluator,
 		func(_ *http.Request, _ *request.RequestInfo) bool { return false }, newSerializer(), time.Minute)
 	withDeadline = WithRequestInfo(withDeadline, &fakeRequestResolver{})
 
@@ -282,6 +285,62 @@ func TestWithRequestDeadlineWithFailedRequestIsAudited(t *testing.T) {
 	}
 }
 
+// identifierRecorder records the identifier of every encoder it hands out.
+type identifierRecorder struct {
+	runtime.NegotiatedSerializer
+	identifiers sets.Set[runtime.Identifier]
+}
+
+func (r identifierRecorder) EncoderForVersion(encoder runtime.Encoder, gv runtime.GroupVersioner) runtime.Encoder {
+	e := r.NegotiatedSerializer.EncoderForVersion(encoder, gv)
+	r.identifiers.Insert(e.Identifier())
+	return e
+}
+
+func TestFailedRequestEncoderIdentifier(t *testing.T) {
+	scheme := runtime.NewScheme()
+	metav1.AddToGroupVersion(scheme, metav1.SchemeGroupVersion)
+	requestInfoFactory := &request.RequestInfoFactory{APIPrefixes: sets.NewString("apis", "api"), GrouplessAPIPrefixes: sets.NewString("api")}
+	notLongRunning := func(_ *http.Request, _ *request.RequestInfo) bool { return false }
+
+	for _, tc := range []struct {
+		name    string
+		handler func(runtime.NegotiatedSerializer) http.Handler
+		query   string
+		code    int
+	}{
+		{
+			name:    "unauthorized",
+			handler: Unauthorized,
+			code:    http.StatusUnauthorized,
+		},
+		{
+			name: "invalid timeout",
+			handler: func(s runtime.NegotiatedSerializer) http.Handler {
+				return WithRequestDeadline(nil, &fakeAuditSink{}, policy.NewFakePolicyRuleEvaluator(auditinternal.LevelNone, nil), notLongRunning, s, time.Minute)
+			},
+			query: "?timeout=foo",
+			code:  http.StatusBadRequest,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// With conversion, as in kube-apiserver: the versioning codec keeps every distinct identifier in a package-level map.
+			codecs := identifierRecorder{serializer.NewCodecFactory(scheme), sets.New[runtime.Identifier]()}
+			handler := WithRequestInfo(tc.handler(codecs), requestInfoFactory)
+			for i := range 100 {
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, newRequest(t, fmt.Sprintf("/apis/group%d.example.com/v%d/things%s", i, i, tc.query)))
+				if w.Code != tc.code {
+					t.Fatalf("unexpected status code %d, expected %d", w.Code, tc.code)
+				}
+			}
+			if codecs.identifiers.Len() != 1 {
+				t.Fatalf("expected one encoder identifier for 100 distinct paths, got %d", codecs.identifiers.Len())
+			}
+		})
+	}
+}
+
 func TestWithRequestDeadlineWithPanic(t *testing.T) {
 	var (
 		panicErrGot interface{}
@@ -295,8 +354,8 @@ func TestWithRequestDeadlineWithPanic(t *testing.T) {
 	})
 
 	fakeSink := &fakeAuditSink{}
-	fakeChecker := policy.FakeChecker(auditinternal.LevelRequestResponse, nil)
-	withDeadline := WithRequestDeadline(handler, fakeSink, fakeChecker,
+	fakeRuleEvaluator := policy.NewFakePolicyRuleEvaluator(auditinternal.LevelRequestResponse, nil)
+	withDeadline := WithRequestDeadline(handler, fakeSink, fakeRuleEvaluator,
 		func(_ *http.Request, _ *request.RequestInfo) bool { return false }, newSerializer(), 1*time.Minute)
 	withDeadline = WithRequestInfo(withDeadline, &fakeRequestResolver{})
 	withPanicRecovery := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -332,8 +391,8 @@ func TestWithRequestDeadlineWithRequestTimesOut(t *testing.T) {
 	})
 
 	fakeSink := &fakeAuditSink{}
-	fakeChecker := policy.FakeChecker(auditinternal.LevelRequestResponse, nil)
-	withDeadline := WithRequestDeadline(handler, fakeSink, fakeChecker,
+	fakeRuleEvaluator := policy.NewFakePolicyRuleEvaluator(auditinternal.LevelRequestResponse, nil)
+	withDeadline := WithRequestDeadline(handler, fakeSink, fakeRuleEvaluator,
 		func(_ *http.Request, _ *request.RequestInfo) bool { return false }, newSerializer(), 1*time.Minute)
 	withDeadline = WithRequestInfo(withDeadline, &fakeRequestResolver{})
 
@@ -380,15 +439,12 @@ func TestWithFailedRequestAudit(t *testing.T) {
 			})
 
 			fakeSink := &fakeAuditSink{}
-			fakeChecker := policy.FakeChecker(auditinternal.LevelRequestResponse, nil)
+			fakeRuleEvaluator := policy.NewFakePolicyRuleEvaluator(auditinternal.LevelRequestResponse, nil)
 
-			withAudit := withFailedRequestAudit(errorHandler, test.statusErr, fakeSink, fakeChecker)
+			withAudit := withFailedRequestAudit(errorHandler, test.statusErr, fakeSink, fakeRuleEvaluator)
 
 			w := httptest.NewRecorder()
-			testRequest, err := http.NewRequest(http.MethodGet, "/apis/v1/namespaces/default/pods", nil)
-			if err != nil {
-				t.Fatalf("failed to create new http testRequest - %v", err)
-			}
+			testRequest := newRequest(t, "/apis/v1/namespaces/default/pods")
 			info := request.RequestInfo{}
 			testRequest = testRequest.WithContext(request.WithRequestInfo(testRequest.Context(), &info))
 
@@ -410,21 +466,21 @@ func TestWithFailedRequestAudit(t *testing.T) {
 					t.Errorf("expected an http.ResponseWriter of type: %T but got: %T", &auditResponseWriter{}, rwGot)
 				}
 
-				auditEventGot := request.AuditEventFrom(requestGot.Context())
-				if auditEventGot == nil {
+				auditContext := audit.AuditContextFrom(requestGot.Context())
+				if auditContext == nil {
 					t.Fatal("expected an audit event object but got nil")
 				}
-				if auditEventGot.Stage != auditinternal.StageResponseStarted {
-					t.Errorf("expected audit event Stage: %s, but got: %s", auditinternal.StageResponseStarted, auditEventGot.Stage)
+				if auditContext.GetEventStage() != auditinternal.StageResponseStarted {
+					t.Errorf("expected audit event Stage: %s, but got: %s", auditinternal.StageResponseStarted, auditContext.GetEventStage())
 				}
-				if auditEventGot.ResponseStatus == nil {
+				if auditContext.GetEventResponseStatus() == nil {
 					t.Fatal("expected a ResponseStatus field of the audit event object, but got nil")
 				}
-				if test.statusCodeExpected != int(auditEventGot.ResponseStatus.Code) {
-					t.Errorf("expected audit event ResponseStatus.Code: %d, but got: %d", test.statusCodeExpected, auditEventGot.ResponseStatus.Code)
+				if test.statusCodeExpected != int(auditContext.GetEventResponseStatus().Code) {
+					t.Errorf("expected audit event ResponseStatus.Code: %d, but got: %d", test.statusCodeExpected, auditContext.GetEventResponseStatus().Code)
 				}
-				if test.statusErr.Error() != auditEventGot.ResponseStatus.Message {
-					t.Errorf("expected audit event ResponseStatus.Message: %s, but got: %s", test.statusErr, auditEventGot.ResponseStatus.Message)
+				if test.statusErr.Error() != auditContext.GetEventResponseStatus().Message {
+					t.Errorf("expected audit event ResponseStatus.Message: %s, but got: %s", test.statusErr, auditContext.GetEventResponseStatus().Message)
 				}
 
 				// verify that the audit event from the request context is written to the audit sink.
@@ -432,8 +488,12 @@ func TestWithFailedRequestAudit(t *testing.T) {
 					t.Fatalf("expected audit sink to have 1 event, but got: %d", len(fakeSink.events))
 				}
 				auditEventFromSink := fakeSink.events[0]
-				if !reflect.DeepEqual(auditEventGot, auditEventFromSink) {
-					t.Errorf("expected the audit event from the request context to be written to the audit sink, but got diffs: %s", cmp.Diff(auditEventGot, auditEventFromSink))
+				eventFromAuditContext := getAuditContextEvent(auditContext)
+
+				if diff := cmp.Diff(eventFromAuditContext, auditEventFromSink, cmp.FilterPath(func(p cmp.Path) bool {
+					return p.String() == "StageTimestamp"
+				}, cmp.Ignore())); diff != "" {
+					t.Errorf("expected the audit event from the request context to be written to the audit sink, but got diffs: %s", diff)
 				}
 			}
 		})
@@ -441,12 +501,12 @@ func TestWithFailedRequestAudit(t *testing.T) {
 }
 
 func newRequest(t *testing.T, requestURL string) *http.Request {
-	req, err := http.NewRequest(http.MethodGet, requestURL, nil)
+	ctx := t.Context()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		t.Fatalf("failed to create new http request - %v", err)
 	}
-
-	return req
+	return req.WithContext(audit.WithAuditContext(req.Context()))
 }
 
 func message(err error) string {

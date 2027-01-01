@@ -18,27 +18,16 @@ package dynamiccertificates
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/x509"
 )
-
-// CertKeyContentProvider provides a certificate and matching private key
-type CertKeyContentProvider interface {
-	// Name is just an identifier
-	Name() string
-	// CurrentCertKeyContent provides cert and key byte content
-	CurrentCertKeyContent() ([]byte, []byte)
-}
-
-// SNICertKeyContentProvider provides a certificate and matching private key as well as optional explicit names
-type SNICertKeyContentProvider interface {
-	CertKeyContentProvider
-	// SNINames provides names used for SNI. May return nil.
-	SNINames() []string
-}
 
 // certKeyContent holds the content for the cert and key
 type certKeyContent struct {
-	cert []byte
-	key  []byte
+	cert    []byte
+	key     []byte
+	certObj *x509.Certificate
+	keyObj  crypto.PrivateKey
 }
 
 func (c *certKeyContent) Equal(rhs *certKeyContent) bool {
@@ -46,6 +35,7 @@ func (c *certKeyContent) Equal(rhs *certKeyContent) bool {
 		return c == rhs
 	}
 
+	// assume certObj and keyObj are always deserialized form of cert and key
 	return bytes.Equal(c.key, rhs.key) && bytes.Equal(c.cert, rhs.cert)
 }
 

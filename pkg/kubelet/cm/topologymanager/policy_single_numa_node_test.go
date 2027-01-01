@@ -29,15 +29,15 @@ func TestPolicySingleNumaNodeCanAdmitPodResult(t *testing.T) {
 	}{
 		{
 			name:     "Preferred is set to false in topology hints",
-			hint:     TopologyHint{nil, false},
+			hint:     TopologyHint{NUMANodeAffinity: nil, Preferred: false},
 			expected: false,
 		},
 	}
+	numaInfo := commonNUMAInfoTwoNodes()
 
 	for _, tc := range tcases {
-		numaNodes := []int{0, 1}
-		policy := NewSingleNumaNodePolicy(numaNodes)
-		result := policy.(*singleNumaNodePolicy).canAdmitPodResult(&tc.hint)
+		policy := singleNumaNodePolicy{numaInfo: numaInfo, opts: PolicyOptions{}}
+		result := policy.canAdmitPodResult(&tc.hint)
 
 		if result != tc.expected {
 			t.Errorf("Expected result to be %t, got %t", tc.expected, result)
@@ -147,20 +147,72 @@ func TestPolicySingleNumaNodeFilterHints(t *testing.T) {
 	}
 
 	for _, tc := range tcases {
-		actual := filterSingleNumaHints(tc.allResources)
-		if !reflect.DeepEqual(tc.expectedResources, actual) {
+		actual := filterSingleNumaHints(unnamedHintLists(tc.allResources))
+		expected := unnamedHintLists(tc.expectedResources)
+		if !reflect.DeepEqual(expected, actual) {
 			t.Errorf("Test Case: %s", tc.name)
-			t.Errorf("Expected result to be %v, got %v", tc.expectedResources, actual)
+			t.Errorf("Expected result to be %v, got %v", expected, actual)
 		}
 	}
 }
 
+// TestPolicySingleNumaNodeFilterHintsKeepsResourceNames checks that the filter
+// returns one entry per input entry, in order, still carrying the name of the
+// resource the hints came from. The merge relies on that to attribute a hint
+// in a permutation back to its resource.
+func TestPolicySingleNumaNodeFilterHintsKeepsResourceNames(t *testing.T) {
+	input := []resourceHints{
+		{
+			resource: "cpu",
+			hints: []TopologyHint{
+				{NUMANodeAffinity: NewTestBitMask(0), Preferred: true},
+				{NUMANodeAffinity: NewTestBitMask(0, 1), Preferred: false},
+			},
+		},
+		{
+			// Everything is filtered out, but the entry and its name stay.
+			resource: "nvidia.com/gpu",
+			hints: []TopologyHint{
+				{NUMANodeAffinity: NewTestBitMask(0, 1), Preferred: false},
+			},
+		},
+		{
+			// A provider with no preference at all names no resource.
+			hints: []TopologyHint{
+				{NUMANodeAffinity: nil, Preferred: true},
+			},
+		},
+	}
+
+	expected := []resourceHints{
+		{
+			resource: "cpu",
+			hints: []TopologyHint{
+				{NUMANodeAffinity: NewTestBitMask(0), Preferred: true},
+			},
+		},
+		{
+			resource: "nvidia.com/gpu",
+		},
+		{
+			hints: []TopologyHint{
+				{NUMANodeAffinity: nil, Preferred: true},
+			},
+		},
+	}
+
+	actual := filterSingleNumaHints(input)
+	if !reflect.DeepEqual(expected, actual) {
+		t.Errorf("Expected result to be %v, got %v", expected, actual)
+	}
+}
+
 func TestPolicySingleNumaNodeMerge(t *testing.T) {
-	numaNodes := []int{0, 1}
-	policy := NewSingleNumaNodePolicy(numaNodes)
+	numaInfo := commonNUMAInfoFourNodes()
+	policy := singleNumaNodePolicy{numaInfo: numaInfo, opts: PolicyOptions{}}
 
-	tcases := commonPolicyMergeTestCases(numaNodes)
-	tcases = append(tcases, policy.(*singleNumaNodePolicy).mergeTestCases(numaNodes)...)
+	tcases := commonPolicyMergeTestCases(numaInfo.Nodes)
+	tcases = append(tcases, policy.mergeTestCases(numaInfo.Nodes)...)
 
-	testPolicyMerge(policy, tcases, t)
+	testPolicyMerge(&policy, tcases, t)
 }

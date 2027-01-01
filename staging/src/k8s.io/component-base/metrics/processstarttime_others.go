@@ -1,4 +1,4 @@
-// +build !windows
+//go:build !windows
 
 /*
 Copyright 2019 The Kubernetes Authors.
@@ -24,15 +24,16 @@ import (
 	"github.com/prometheus/procfs"
 )
 
-func getProcessStart() (float64, error) {
+func GetProcessStart() (float64, error) {
 	pid := os.Getpid()
 	p, err := procfs.NewProc(pid)
 	if err != nil {
 		return 0, err
 	}
 
-	if stat, err := p.Stat(); err == nil {
-		return stat.StartTime()
+	stat, err := p.Stat()
+	if err != nil {
+		return 0, err
 	}
-	return 0, err
+	return stat.StartTime()
 }

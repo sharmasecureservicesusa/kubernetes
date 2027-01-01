@@ -35,7 +35,7 @@ func CRDFromDynamic(client dynamic.Interface) CRDGetter {
 	return func() ([]schema.GroupKind, error) {
 		list, err := client.Resource(schema.GroupVersionResource{
 			Group:    "apiextensions.k8s.io",
-			Version:  "v1beta1",
+			Version:  "v1",
 			Resource: "customresourcedefinitions",
 		}).List(context.TODO(), metav1.ListOptions{})
 		if err != nil {
@@ -48,7 +48,7 @@ func CRDFromDynamic(client dynamic.Interface) CRDGetter {
 		gks := []schema.GroupKind{}
 
 		// We need to parse the list to get the gvk, I guess that's fine.
-		for _, crd := range (*list).Items {
+		for _, crd := range list.Items {
 			// Look for group, version, and kind
 			group, _, _ := unstructured.NestedString(crd.Object, "spec", "group")
 			kind, _, _ := unstructured.NestedString(crd.Object, "spec", "names", "kind")

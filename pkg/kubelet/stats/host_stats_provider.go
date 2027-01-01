@@ -18,9 +18,10 @@ package stats
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
-	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
+	cadvisorapi "github.com/google/cadvisor/lib/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
@@ -30,7 +31,7 @@ import (
 )
 
 // PodEtcHostsPathFunc is a function to fetch a etc hosts path by pod uid and whether etc host path is supported by the runtime
-type PodEtcHostsPathFunc func(podUID types.UID) (string, bool)
+type PodEtcHostsPathFunc func(podUID types.UID) string
 
 // metricsProviderByPath maps a path to its metrics provider
 type metricsProviderByPath map[string]volume.MetricsProvider
@@ -38,11 +39,11 @@ type metricsProviderByPath map[string]volume.MetricsProvider
 // HostStatsProvider defines an interface for providing host stats associated with pod.
 type HostStatsProvider interface {
 	// getPodLogStats gets stats associated with pod log usage
-	getPodLogStats(podNamespace, podName string, podUID types.UID, rootFsInfo *cadvisorapiv2.FsInfo) (*statsapi.FsStats, error)
+	getPodLogStats(podNamespace, podName string, podUID types.UID, rootFsInfo *cadvisorapi.FsInfo) (*statsapi.FsStats, error)
 	// getPodContainerLogStats gets stats associated with container log usage
-	getPodContainerLogStats(podNamespace, podName string, podUID types.UID, containerName string, rootFsInfo *cadvisorapiv2.FsInfo) (*statsapi.FsStats, error)
+	getPodContainerLogStats(podNamespace, podName string, podUID types.UID, containerName string, rootFsInfo *cadvisorapi.FsInfo) (*statsapi.FsStats, error)
 	// getPodEtcHostsStats gets stats associated with pod etc-hosts usage
-	getPodEtcHostsStats(podUID types.UID, rootFsInfo *cadvisorapiv2.FsInfo) (*statsapi.FsStats, error)
+	getPodEtcHostsStats(podUID types.UID, rootFsInfo *cadvisorapi.FsInfo) (*statsapi.FsStats, error)
 }
 
 type hostStatsProvider struct {
@@ -50,17 +51,20 @@ type hostStatsProvider struct {
 	osInterface kubecontainer.OSInterface
 	// podEtcHostsPathFunc fetches a pod etc hosts path by uid.
 	podEtcHostsPathFunc PodEtcHostsPathFunc
+	// podLogsDirectory is the root directory path for pod logs.
+	podLogsDirectory string
 }
 
 // NewHostStatsProvider returns a new HostStatsProvider type struct.
-func NewHostStatsProvider(osInterface kubecontainer.OSInterface, podEtcHostsPathFunc PodEtcHostsPathFunc) HostStatsProvider {
+func NewHostStatsProvider(osInterface kubecontainer.OSInterface, podEtcHostsPathFunc PodEtcHostsPathFunc, podLogsDirectory string) HostStatsProvider {
 	return hostStatsProvider{
 		osInterface:         osInterface,
 		podEtcHostsPathFunc: podEtcHostsPathFunc,
+		podLogsDirectory:    podLogsDirectory,
 	}
 }
 
-func (h hostStatsProvider) getPodLogStats(podNamespace, podName string, podUID types.UID, rootFsInfo *cadvisorapiv2.FsInfo) (*statsapi.FsStats, error) {
+func (h hostStatsProvider) getPodLogStats(podNamespace, podName string, podUID types.UID, rootFsInfo *cadvisorapi.FsInfo) (*statsapi.FsStats, error) {
 	metricsByPath, err := h.podLogMetrics(podNamespace, podName, podUID)
 	if err != nil {
 		return nil, err
@@ -69,7 +73,7 @@ func (h hostStatsProvider) getPodLogStats(podNamespace, podName string, podUID t
 }
 
 // getPodContainerLogStats gets stats for container
-func (h hostStatsProvider) getPodContainerLogStats(podNamespace, podName string, podUID types.UID, containerName string, rootFsInfo *cadvisorapiv2.FsInfo) (*statsapi.FsStats, error) {
+func (h hostStatsProvider) getPodContainerLogStats(podNamespace, podName string, podUID types.UID, containerName string, rootFsInfo *cadvisorapi.FsInfo) (*statsapi.FsStats, error) {
 	metricsByPath, err := h.podContainerLogMetrics(podNamespace, podName, podUID, containerName)
 	if err != nil {
 		return nil, err
@@ -78,10 +82,11 @@ func (h hostStatsProvider) getPodContainerLogStats(podNamespace, podName string,
 }
 
 // getPodEtcHostsStats gets status for pod etc hosts usage
-func (h hostStatsProvider) getPodEtcHostsStats(podUID types.UID, rootFsInfo *cadvisorapiv2.FsInfo) (*statsapi.FsStats, error) {
+func (h hostStatsProvider) getPodEtcHostsStats(podUID types.UID, rootFsInfo *cadvisorapi.FsInfo) (*statsapi.FsStats, error) {
 	// Runtimes may not support etc hosts file (Windows with docker)
-	podEtcHostsPath, isEtcHostsSupported := h.podEtcHostsPathFunc(podUID)
-	if !isEtcHostsSupported {
+	podEtcHostsPath := h.podEtcHostsPathFunc(podUID)
+	// Some pods have an explicit /etc/hosts mount and the Kubelet will not create an etc-hosts file for them
+	if _, err := os.Stat(podEtcHostsPath); os.IsNotExist(err) {
 		return nil, nil
 	}
 
@@ -100,12 +105,12 @@ func (h hostStatsProvider) getPodEtcHostsStats(podUID types.UID, rootFsInfo *cad
 }
 
 func (h hostStatsProvider) podLogMetrics(podNamespace, podName string, podUID types.UID) (metricsProviderByPath, error) {
-	podLogsDirectoryPath := kuberuntime.BuildPodLogsDirectory(podNamespace, podName, podUID)
+	podLogsDirectoryPath := kuberuntime.BuildPodLogsDirectory(h.podLogsDirectory, podNamespace, podName, podUID)
 	return h.fileMetricsByDir(podLogsDirectoryPath)
 }
 
 func (h hostStatsProvider) podContainerLogMetrics(podNamespace, podName string, podUID types.UID, containerName string) (metricsProviderByPath, error) {
-	podContainerLogsDirectoryPath := kuberuntime.BuildContainerLogsDirectory(podNamespace, podName, podUID, containerName)
+	podContainerLogsDirectoryPath := kuberuntime.BuildContainerLogsDirectory(h.podLogsDirectory, podNamespace, podName, podUID, containerName)
 	return h.fileMetricsByDir(podContainerLogsDirectoryPath)
 }
 
@@ -128,7 +133,7 @@ func (h hostStatsProvider) fileMetricsByDir(dirname string) (metricsProviderByPa
 }
 
 // metricsByPathToFsStats converts a metrics provider by path to fs stats
-func metricsByPathToFsStats(metricsByPath metricsProviderByPath, rootFsInfo *cadvisorapiv2.FsInfo) (*statsapi.FsStats, error) {
+func metricsByPathToFsStats(metricsByPath metricsProviderByPath, rootFsInfo *cadvisorapi.FsInfo) (*statsapi.FsStats, error) {
 	result := rootFsInfoToFsStats(rootFsInfo)
 	for fpath, metrics := range metricsByPath {
 		hostMetrics, err := metrics.GetMetrics()
@@ -145,7 +150,7 @@ func metricsByPathToFsStats(metricsByPath metricsProviderByPath, rootFsInfo *cad
 }
 
 // rootFsInfoToFsStats is a utility to convert rootFsInfo into statsapi.FsStats
-func rootFsInfoToFsStats(rootFsInfo *cadvisorapiv2.FsInfo) *statsapi.FsStats {
+func rootFsInfoToFsStats(rootFsInfo *cadvisorapi.FsInfo) *statsapi.FsStats {
 	return &statsapi.FsStats{
 		Time:           metav1.NewTime(rootFsInfo.Timestamp),
 		AvailableBytes: &rootFsInfo.Available,

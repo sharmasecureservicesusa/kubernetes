@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	autoscaling "k8s.io/api/autoscaling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,13 +32,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apiserver/pkg/features"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/dynamic"
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	"k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	"k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apiextensions-apiserver/test/integration/fixtures"
+	"k8s.io/utils/ptr"
 )
 
 var labelSelectorPath = ".status.labelSelector"
@@ -105,6 +105,26 @@ func NewNoxuSubresourceInstance(namespace, name, version string) *unstructured.U
 			"spec": map[string]interface{}{
 				"num":      int64(10),
 				"replicas": int64(3),
+			},
+			"status": map[string]interface{}{
+				"replicas": int64(7),
+			},
+		},
+	}
+}
+
+func NewNoxuSubresourceInstanceWithReplicas(namespace, name, version, replicasField string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": fmt.Sprintf("mygroup.example.com/%s", version),
+			"kind":       "WishIHadChosenNoxu",
+			"metadata": map[string]interface{}{
+				"namespace": namespace,
+				"name":      name,
+			},
+			"spec": map[string]interface{}{
+				"num":         int64(10),
+				replicasField: int64(3),
 			},
 			"status": map[string]interface{}{
 				"replicas": int64(7),
@@ -307,14 +327,6 @@ func TestScaleSubresource(t *testing.T) {
 				t.Fatalf("Scale.Status.Selector: expected: %v, got: %v", "bar", gottenScale.Status.Selector)
 			}
 
-			if !utilfeature.DefaultFeatureGate.Enabled(features.RemoveSelfLink) {
-				// check self link
-				expectedSelfLink := fmt.Sprintf("/apis/mygroup.example.com/%s/namespaces/not-the-default/noxus/foo/scale", v.Name)
-				if gottenScale.GetSelfLink() != expectedSelfLink {
-					t.Fatalf("Scale.Metadata.SelfLink: expected: %v, got: %v", expectedSelfLink, gottenScale.GetSelfLink())
-				}
-			}
-
 			// update the scale object
 			// check that spec is updated, but status is not
 			gottenScale.Spec.Replicas = 5
@@ -369,6 +381,85 @@ func TestScaleSubresource(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+func TestApplyScaleSubresource(t *testing.T) {
+	tearDown, config, _, err := fixtures.StartDefaultServer(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tearDown()
+
+	apiExtensionClient, err := clientset.NewForConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamicClient, err := dynamic.NewForConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	noxuDefinition := NewNoxuSubresourcesCRDs(apiextensionsv1.NamespaceScoped)[0]
+	subresources, err := getSubresourcesForVersion(noxuDefinition, "v1beta1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subresources.Scale.SpecReplicasPath = ".spec.replicas[0]"
+	noxuDefinition, err = fixtures.CreateNewV1CustomResourceDefinition(noxuDefinition, apiExtensionClient, dynamicClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a client for it.
+	ns := "not-the-default"
+	noxuResourceClient := newNamespacedCustomResourceVersionedClient(ns, dynamicClient, noxuDefinition, "v1beta1")
+
+	obj := NewNoxuSubresourceInstanceWithReplicas(ns, "foo", "v1beta1", "replicas[0]")
+	obj, err = noxuResourceClient.Create(context.TODO(), obj, metav1.CreateOptions{})
+	if err != nil {
+		t.Logf("%#v", obj)
+		t.Fatalf("Failed to create CustomResource: %v", err)
+	}
+
+	noxuResourceClient = newNamespacedCustomResourceVersionedClient(ns, dynamicClient, noxuDefinition, "v1")
+	patch := `{"metadata": {"name": "foo"}, "kind": "WishIHadChosenNoxu", "apiVersion": "mygroup.example.com/v1", "spec": {"replicas": 3}}`
+	obj, err = noxuResourceClient.Patch(context.TODO(), "foo", types.ApplyPatchType, []byte(patch), metav1.PatchOptions{FieldManager: "applier"})
+	if err != nil {
+		t.Logf("%#v", obj)
+		t.Fatalf("Failed to Apply CustomResource: %v", err)
+	}
+
+	if got := len(obj.GetManagedFields()); got != 2 {
+		t.Fatalf("Expected 2 managed fields, got %v: %v", got, obj.GetManagedFields())
+	}
+
+	_, err = noxuResourceClient.Patch(context.TODO(), "foo", types.MergePatchType, []byte(`{"spec": {"replicas": 5}}`), metav1.PatchOptions{FieldManager: "scaler"}, "scale")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	obj, err = noxuResourceClient.Get(context.TODO(), "foo", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to Get CustomResource: %v", err)
+	}
+
+	// Managed fields should have 3 entries: one for scale, one for spec, and one for the rest of the fields
+	managedFields := obj.GetManagedFields()
+	if len(managedFields) != 3 {
+		t.Fatalf("Expected 3 managed fields, got %v: %v", len(managedFields), obj.GetManagedFields())
+	}
+	specEntry := managedFields[0]
+	if specEntry.Manager != "applier" || specEntry.APIVersion != "mygroup.example.com/v1" || specEntry.Operation != "Apply" || specEntry.FieldsV1.GetRawString() != `{"f:spec":{}}` || specEntry.Subresource != "" {
+		t.Fatalf("Unexpected entry: %v", specEntry)
+	}
+	scaleEntry := managedFields[1]
+	if scaleEntry.Manager != "scaler" || scaleEntry.APIVersion != "mygroup.example.com/v1" || scaleEntry.Operation != "Update" || scaleEntry.FieldsV1.GetRawString() != `{"f:spec":{"f:replicas":{}}}` || scaleEntry.Subresource != "scale" {
+		t.Fatalf("Unexpected entry: %v", scaleEntry)
+	}
+	restEntry := managedFields[2]
+	if restEntry.Manager != "integration.test" || restEntry.APIVersion != "mygroup.example.com/v1beta1" {
+		t.Fatalf("Unexpected entry: %v", restEntry)
 	}
 }
 
@@ -437,7 +528,7 @@ func TestValidateOnlyStatus(t *testing.T) {
 				Properties: map[string]apiextensionsv1.JSONSchemaProps{
 					"num": {
 						Type:    "integer",
-						Maximum: float64Ptr(10),
+						Maximum: ptr.To[float64](10),
 					},
 				},
 			},
@@ -446,7 +537,7 @@ func TestValidateOnlyStatus(t *testing.T) {
 				Properties: map[string]apiextensionsv1.JSONSchemaProps{
 					"num": {
 						Type:    "integer",
-						Maximum: float64Ptr(10),
+						Maximum: ptr.To[float64](10),
 					},
 				},
 			},
@@ -505,8 +596,9 @@ func TestValidateOnlyStatus(t *testing.T) {
 			if !isStatus || statusError == nil {
 				t.Fatalf("expected status error, got %T: %v", err, err)
 			}
-			if !strings.Contains(statusError.Error(), "Invalid value") {
-				t.Fatalf("expected 'Invalid value' in error, got: %v", err)
+			expectedErr := "WishIHadChosenNoxu.mygroup.example.com \"foo\" is invalid: status.num: Invalid value: 15: num in body should be less than or equal to 10"
+			if !strings.Contains(statusError.Error(), expectedErr) {
+				t.Fatalf("expected %q in error, got: %v", expectedErr, err)
 			}
 			noxuResourceClient.Delete(context.TODO(), "foo", metav1.DeleteOptions{})
 		}
@@ -733,34 +825,20 @@ func TestSubresourcePatch(t *testing.T) {
 			expectInt64(t, patchedNoxuInstance.UnstructuredContent(), 999, "status", "num") // .status.num should be 999
 			expectInt64(t, patchedNoxuInstance.UnstructuredContent(), 10, "spec", "num")    // .spec.num should remain 10
 
+			// server-side-apply increments resouceVersion if the resource is unchanged for 1 second after the previous write,
+			// and by waiting a second we ensure that resourceVersion will be updated if the no-op patch increments resourceVersion
+			time.Sleep(time.Second)
 			// no-op patch
-			rv := ""
+			rv := patchedNoxuInstance.GetResourceVersion()
 			found := false
-			// TODO: remove this retry once http://issue.k8s.io/75564 is resolved, and expect the resourceVersion to remain unchanged 100% of the time.
-			// server-side-apply incorrectly considers spec fields in patches submitted to /status when updating managedFields timestamps, so this patch is racy:
-			// if it spans a 1-second boundary from the last write, server-side-apply updates the managedField timestamp and increments resourceVersion.
-			for i := 0; i < 10; i++ {
-				rv, found, err = unstructured.NestedString(patchedNoxuInstance.UnstructuredContent(), "metadata", "resourceVersion")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !found {
-					t.Fatalf("metadata.resourceVersion not found")
-				}
-
-				t.Logf("Patching .status.num again to 999")
-				patchedNoxuInstance, err = noxuResourceClient.Patch(context.TODO(), "foo", types.MergePatchType, patch, metav1.PatchOptions{}, "status")
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				// make sure no-op patch does not increment resourceVersion
-				expectInt64(t, patchedNoxuInstance.UnstructuredContent(), 999, "status", "num")
-				expectInt64(t, patchedNoxuInstance.UnstructuredContent(), 10, "spec", "num")
-				if patchedNoxuInstance.GetResourceVersion() == rv {
-					break
-				}
-				t.Logf("resource version changed - retrying")
+			t.Logf("Patching .status.num again to 999")
+			patchedNoxuInstance, err = noxuResourceClient.Patch(context.TODO(), "foo", types.MergePatchType, patch, metav1.PatchOptions{}, "status")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
+			// make sure no-op patch does not increment resourceVersion
+			expectInt64(t, patchedNoxuInstance.UnstructuredContent(), 999, "status", "num")
+			expectInt64(t, patchedNoxuInstance.UnstructuredContent(), 10, "spec", "num")
 			expectString(t, patchedNoxuInstance.UnstructuredContent(), rv, "metadata", "resourceVersion")
 
 			// empty patch

@@ -20,7 +20,7 @@ import (
 	"reflect"
 	"testing"
 
-	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
+	cadvisorapi "github.com/google/cadvisor/lib/model"
 
 	kubecontainertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 
@@ -33,14 +33,14 @@ func Test_hostStatsProvider_getPodEtcHostsStats(t *testing.T) {
 		name                string
 		podEtcHostsPathFunc PodEtcHostsPathFunc
 		podUID              types.UID
-		rootFsInfo          *cadvisorapiv2.FsInfo
+		rootFsInfo          *cadvisorapi.FsInfo
 		want                *statsapi.FsStats
 		wantErr             bool
 	}{
 		{
 			name: "Should return nil for runtimes that do not support etc host file",
-			podEtcHostsPathFunc: func(podUID types.UID) (string, bool) {
-				return "", false
+			podEtcHostsPathFunc: func(podUID types.UID) string {
+				return ""
 			},
 			podUID:     "fake0001",
 			rootFsInfo: nil,

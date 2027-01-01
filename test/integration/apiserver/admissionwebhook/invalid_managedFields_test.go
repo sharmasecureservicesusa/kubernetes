@@ -23,7 +23,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	v1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/managedfields"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/endpoints/handlers/fieldmanager"
@@ -125,6 +126,7 @@ func TestMutatingWebhookResetsInvalidManagedFields(t *testing.T) {
 	// Make sure reset happens on patch requests
 	// wait until new webhook is called
 	if err := wait.PollImmediate(time.Millisecond*5, wait.ForeverTestTimeout, func() (bool, error) {
+		defer recordedWarnings.Reset()
 		pod, err = client.CoreV1().Pods("default").Patch(context.TODO(), invalidManagedFieldsMarkerFixture.Name, types.JSONPatchType, []byte("[]"), metav1.PatchOptions{})
 		if err != nil {
 			return false, err
@@ -133,21 +135,20 @@ func TestMutatingWebhookResetsInvalidManagedFields(t *testing.T) {
 			lastErr = err
 			return false, nil
 		}
+		if warningWriter.WarningCount() != 1 {
+			lastErr = fmt.Errorf("expected one warning, got: %v", warningWriter.WarningCount())
+			return false, nil
+		}
+		if !strings.Contains(recordedWarnings.String(), expectedWarning) {
+			lastErr = fmt.Errorf("unexpected warning, expected: \n%v\n, got: \n%v",
+				expectedWarning, recordedWarnings.String())
+			return false, nil
+		}
+		lastErr = nil
 		return true, nil
-	}); err != nil {
+	}); err != nil || lastErr != nil {
 		t.Fatalf("failed to wait for apiserver handling webhook mutation: %v, last error: %v", err, lastErr)
 	}
-	if lastErr != nil {
-		t.Fatal(lastErr)
-	}
-	if warningWriter.WarningCount() != 1 {
-		t.Errorf("expected one warning, got: %v", warningWriter.WarningCount())
-	}
-	if !strings.Contains(recordedWarnings.String(), expectedWarning) {
-		t.Errorf("unexpected warning, expected: \n%v\n, got: \n%v",
-			expectedWarning, recordedWarnings.String())
-	}
-	recordedWarnings.Reset()
 
 	// Make sure reset happens in update requests
 	pod, err = client.CoreV1().Pods("default").Update(context.TODO(), pod, metav1.UpdateOptions{})
@@ -169,8 +170,9 @@ func TestMutatingWebhookResetsInvalidManagedFields(t *testing.T) {
 // validate against both decoding and validation to make sure we use the hardest rule between the both to reset
 // with decoding being as strict as it gets, only using it should be enough in admission
 func validateManagedFieldsAndDecode(managedFields []metav1.ManagedFieldsEntry) error {
-	if _, err := fieldmanager.DecodeManagedFields(managedFields); err != nil {
+	if err := managedfields.ValidateManagedFields(managedFields); err != nil {
 		return err
+
 	}
 	validationErrs := v1validation.ValidateManagedFields(managedFields, field.NewPath("metadata").Child("managedFields"))
 	return validationErrs.ToAggregate()
@@ -179,7 +181,7 @@ func validateManagedFieldsAndDecode(managedFields []metav1.ManagedFieldsEntry) e
 func newInvalidManagedFieldsWebhookHandler(t *testing.T) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
-		data, err := ioutil.ReadAll(r.Body)
+		data, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}

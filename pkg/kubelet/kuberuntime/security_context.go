@@ -17,14 +17,19 @@ limitations under the License.
 package kuberuntime
 
 import (
+	"context"
+	"fmt"
+
 	v1 "k8s.io/api/core/v1"
-	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1alpha2"
-	"k8s.io/kubernetes/pkg/security/apparmor"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+	"k8s.io/kubernetes/pkg/features"
+	runtimeutil "k8s.io/kubernetes/pkg/kubelet/kuberuntime/util"
 	"k8s.io/kubernetes/pkg/securitycontext"
 )
 
 // determineEffectiveSecurityContext gets container's security context from v1.Pod and v1.Container.
-func (m *kubeGenericRuntimeManager) determineEffectiveSecurityContext(pod *v1.Pod, container *v1.Container, uid *int64, username string) *runtimeapi.LinuxContainerSecurityContext {
+func (m *kubeGenericRuntimeManager) determineEffectiveSecurityContext(ctx context.Context, pod *v1.Pod, container *v1.Container, uid *int64, username string) (*runtimeapi.LinuxContainerSecurityContext, error) {
 	effectiveSc := securitycontext.DetermineEffectiveSecurityContext(pod, container)
 	synthesized := convertToRuntimeSecurityContext(effectiveSc)
 	if synthesized == nil {
@@ -33,15 +38,18 @@ func (m *kubeGenericRuntimeManager) determineEffectiveSecurityContext(pod *v1.Po
 			ReadonlyPaths: securitycontext.ConvertToRuntimeReadonlyPaths(effectiveSc.ProcMount),
 		}
 	}
+	var err error
 
-	// TODO: Deprecated, remove after we switch to Seccomp field
-	// set SeccompProfilePath.
-	synthesized.SeccompProfilePath = m.getSeccompProfilePath(pod.Annotations, container.Name, pod.Spec.SecurityContext, container.SecurityContext)
-
-	synthesized.Seccomp = m.getSeccompProfile(pod.Annotations, container.Name, pod.Spec.SecurityContext, container.SecurityContext)
+	synthesized.Seccomp, err = m.getSeccompProfile(pod.Annotations, container.Name, pod.Spec.SecurityContext, container.SecurityContext, m.seccompDefault)
+	if err != nil {
+		return nil, err
+	}
 
 	// set ApparmorProfile.
-	synthesized.ApparmorProfile = apparmor.GetProfileNameFromPodAnnotations(pod.Annotations, container.Name)
+	synthesized.Apparmor, synthesized.ApparmorProfile, err = getAppArmorProfile(pod, container)
+	if err != nil {
+		return nil, err
+	}
 
 	// set RunAsUser.
 	if synthesized.RunAsUser == nil {
@@ -52,7 +60,19 @@ func (m *kubeGenericRuntimeManager) determineEffectiveSecurityContext(pod *v1.Po
 	}
 
 	// set namespace options and supplemental groups.
-	synthesized.NamespaceOptions = namespacesForPod(pod)
+	namespaceOptions, err := runtimeutil.NamespacesForPod(ctx, pod, m.runtimeHelper, m.runtimeClassManager)
+	if err != nil {
+		return nil, err
+	}
+	synthesized.NamespaceOptions = namespaceOptions
+	if utilfeature.DefaultFeatureGate.Enabled(features.CgroupNamespacesSupport) && container.HostCgroupNamespace != nil {
+		// Leaving CgroupnsOptions nil lets the runtime apply its default mode.
+		mode := runtimeapi.NamespaceMode_CONTAINER
+		if *container.HostCgroupNamespace {
+			mode = runtimeapi.NamespaceMode_NODE
+		}
+		synthesized.NamespaceOptions.CgroupnsOptions = &runtimeapi.CgroupNamespace{Mode: mode}
+	}
 	podSc := pod.Spec.SecurityContext
 	if podSc != nil {
 		if podSc.FSGroup != nil {
@@ -64,6 +84,14 @@ func (m *kubeGenericRuntimeManager) determineEffectiveSecurityContext(pod *v1.Po
 				synthesized.SupplementalGroups = append(synthesized.SupplementalGroups, int64(sg))
 			}
 		}
+
+		if podSc.SupplementalGroupsPolicy != nil {
+			policyValue, ok := runtimeapi.SupplementalGroupsPolicy_value[string(*podSc.SupplementalGroupsPolicy)]
+			if !ok {
+				return nil, fmt.Errorf("unsupported supplementalGroupsPolicy: %s", string(*podSc.SupplementalGroupsPolicy))
+			}
+			synthesized.SupplementalGroupsPolicy = runtimeapi.SupplementalGroupsPolicy(policyValue)
+		}
 	}
 	if groups := m.runtimeHelper.GetExtraSupplementalGroupsForPod(pod); len(groups) > 0 {
 		synthesized.SupplementalGroups = append(synthesized.SupplementalGroups, groups...)
@@ -74,7 +102,40 @@ func (m *kubeGenericRuntimeManager) determineEffectiveSecurityContext(pod *v1.Po
 	synthesized.MaskedPaths = securitycontext.ConvertToRuntimeMaskedPaths(effectiveSc.ProcMount)
 	synthesized.ReadonlyPaths = securitycontext.ConvertToRuntimeReadonlyPaths(effectiveSc.ProcMount)
 
-	return synthesized
+	if utilfeature.DefaultFeatureGate.Enabled(features.CgroupOptions) &&
+		effectiveSc.CgroupOptions != nil && effectiveSc.CgroupOptions.MountMode != nil {
+		switch *effectiveSc.CgroupOptions.MountMode {
+		case v1.CgroupMountModeReadWrite:
+			if err := m.checkWritableCgroupNodeRequirements(); err != nil {
+				return nil, err
+			}
+			synthesized.CgroupMountMode = runtimeapi.CgroupMountMode_CGROUP_MOUNT_MODE_READ_WRITE
+		case v1.CgroupMountModeReadOnly:
+			synthesized.CgroupMountMode = runtimeapi.CgroupMountMode_CGROUP_MOUNT_MODE_READ_ONLY
+		default:
+			return nil, fmt.Errorf("unsupported cgroup mount mode: %s", string(*effectiveSc.CgroupOptions.MountMode))
+		}
+	}
+
+	if err := validateCgroupNamespaceMountMode(container.Name, synthesized); err != nil {
+		return nil, err
+	}
+
+	return synthesized, nil
+}
+
+func (m *kubeGenericRuntimeManager) checkWritableCgroupNodeRequirements() error {
+	nodeConfig := m.containerManager.GetNodeConfig()
+	if nodeConfig.CgroupVersion != 2 {
+		return fmt.Errorf("writable cgroups require cgroup v2")
+	}
+	if !nodeConfig.CgroupNsdelegate {
+		return fmt.Errorf("writable cgroups require the cgroup filesystem to be mounted with nsdelegate")
+	}
+	if !nodeConfig.CgroupsPerQOS {
+		return fmt.Errorf("writable cgroups require the kubelet to manage a cgroup per pod (--cgroups-per-qos)")
+	}
+	return nil
 }
 
 // convertToRuntimeSecurityContext converts v1.SecurityContext to runtimeapi.SecurityContext.
@@ -135,4 +196,15 @@ func convertToRuntimeCapabilities(opts *v1.Capabilities) *runtimeapi.Capability 
 	}
 
 	return capabilities
+}
+
+// validateCgroupNamespaceMountMode rejects a writable cgroup filesystem in the host cgroup namespace
+// for a non-privileged container, as it would expose the node's entire cgroup hierarchy as writable.
+func validateCgroupNamespaceMountMode(containerName string, sc *runtimeapi.LinuxContainerSecurityContext) error {
+	if sc.GetNamespaceOptions().GetCgroupnsOptions().GetMode() == runtimeapi.NamespaceMode_NODE &&
+		sc.GetCgroupMountMode() == runtimeapi.CgroupMountMode_CGROUP_MOUNT_MODE_READ_WRITE &&
+		!sc.GetPrivileged() {
+		return fmt.Errorf("container %q must be privileged to use a read-write cgroup mount with the host cgroup namespace", containerName)
+	}
+	return nil
 }

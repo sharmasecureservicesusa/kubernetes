@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -31,15 +30,14 @@ import (
 
 	"github.com/lithammer/dedent"
 	"github.com/spf13/cobra"
-	kubeadmapiv1beta2 "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm/v1beta2"
+
+	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
+	kubeadmapiv1 "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm/v1beta4"
 	outputapischeme "k8s.io/kubernetes/cmd/kubeadm/app/apis/output/scheme"
 	"k8s.io/kubernetes/cmd/kubeadm/app/constants"
 	kubeadmutil "k8s.io/kubernetes/cmd/kubeadm/app/util"
-	configutil "k8s.io/kubernetes/cmd/kubeadm/app/util/config"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/output"
 	utilruntime "k8s.io/kubernetes/cmd/kubeadm/app/util/runtime"
-	"k8s.io/utils/exec"
-	fakeexec "k8s.io/utils/exec/testing"
 )
 
 const (
@@ -52,19 +50,6 @@ var (
 	dummyKubernetesVersion    = constants.MinimumControlPlaneVersion
 	dummyKubernetesVersionStr = dummyKubernetesVersion.String()
 )
-
-func TestNewCmdConfigImagesList(t *testing.T) {
-	var output bytes.Buffer
-	mockK8sVersion := dummyKubernetesVersionStr
-	images := newCmdConfigImagesList(&output, &mockK8sVersion)
-	if err := images.RunE(nil, nil); err != nil {
-		t.Fatalf("Error from running the images command: %v", err)
-	}
-	actual := strings.Split(output.String(), "\n")
-	if len(actual) != defaultNumberOfImages {
-		t.Fatalf("Expected %v but found %v images", defaultNumberOfImages, len(actual))
-	}
-}
 
 func TestImagesListRunWithCustomConfigPath(t *testing.T) {
 	testcases := []struct {
@@ -81,10 +66,9 @@ func TestImagesListRunWithCustomConfigPath(t *testing.T) {
 				constants.CurrentKubernetesVersion.String(),
 			},
 			configContents: []byte(dedent.Dedent(fmt.Sprintf(`
-				apiVersion: kubeadm.k8s.io/v1beta2
-				kind: ClusterConfiguration
-				kubernetesVersion: %s
-			`, constants.CurrentKubernetesVersion))),
+apiVersion: %s
+kind: ClusterConfiguration
+kubernetesVersion: %s`, kubeadmapiv1.SchemeGroupVersion.String(), constants.CurrentKubernetesVersion))),
 		},
 		{
 			name:               "use coredns",
@@ -93,10 +77,9 @@ func TestImagesListRunWithCustomConfigPath(t *testing.T) {
 				"coredns",
 			},
 			configContents: []byte(dedent.Dedent(fmt.Sprintf(`
-				apiVersion: kubeadm.k8s.io/v1beta2
-				kind: ClusterConfiguration
-				kubernetesVersion: %s
-			`, constants.MinimumControlPlaneVersion))),
+apiVersion: %s
+kind: ClusterConfiguration
+kubernetesVersion: %s`, kubeadmapiv1.SchemeGroupVersion.String(), constants.MinimumControlPlaneVersion))),
 		},
 	}
 
@@ -108,18 +91,18 @@ func TestImagesListRunWithCustomConfigPath(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			tmpDir, err := ioutil.TempDir("", "kubeadm-images-test")
+			tmpDir, err := os.MkdirTemp("", "kubeadm-images-test")
 			if err != nil {
 				t.Fatalf("Unable to create temporary directory: %v", err)
 			}
 			defer os.RemoveAll(tmpDir)
 
 			configFilePath := filepath.Join(tmpDir, "test-config-file")
-			if err := ioutil.WriteFile(configFilePath, tc.configContents, 0644); err != nil {
+			if err := os.WriteFile(configFilePath, tc.configContents, 0644); err != nil {
 				t.Fatalf("Failed writing a config file: %v", err)
 			}
 
-			i, err := NewImagesList(configFilePath, &kubeadmapiv1beta2.ClusterConfiguration{
+			i, err := NewImagesList(configFilePath, &kubeadmapiv1.ClusterConfiguration{
 				KubernetesVersion: dummyKubernetesVersionStr,
 			})
 			if err != nil {
@@ -146,21 +129,21 @@ func TestImagesListRunWithCustomConfigPath(t *testing.T) {
 func TestConfigImagesListRunWithoutPath(t *testing.T) {
 	testcases := []struct {
 		name           string
-		cfg            kubeadmapiv1beta2.ClusterConfiguration
+		cfg            kubeadmapiv1.ClusterConfiguration
 		expectedImages int
 	}{
 		{
 			name:           "empty config",
 			expectedImages: defaultNumberOfImages,
-			cfg: kubeadmapiv1beta2.ClusterConfiguration{
+			cfg: kubeadmapiv1.ClusterConfiguration{
 				KubernetesVersion: dummyKubernetesVersionStr,
 			},
 		},
 		{
 			name: "external etcd configuration",
-			cfg: kubeadmapiv1beta2.ClusterConfiguration{
-				Etcd: kubeadmapiv1beta2.Etcd{
-					External: &kubeadmapiv1beta2.ExternalEtcd{
+			cfg: kubeadmapiv1.ClusterConfiguration{
+				Etcd: kubeadmapiv1.Etcd{
+					External: &kubeadmapiv1.ExternalEtcd{
 						Endpoints: []string{"https://some.etcd.com:2379"},
 					},
 				},
@@ -170,7 +153,7 @@ func TestConfigImagesListRunWithoutPath(t *testing.T) {
 		},
 		{
 			name: "coredns enabled",
-			cfg: kubeadmapiv1beta2.ClusterConfiguration{
+			cfg: kubeadmapiv1.ClusterConfiguration{
 				KubernetesVersion: dummyKubernetesVersionStr,
 			},
 			expectedImages: defaultNumberOfImages,
@@ -205,8 +188,8 @@ func TestConfigImagesListRunWithoutPath(t *testing.T) {
 
 func TestConfigImagesListOutput(t *testing.T) {
 
-	etcdVersion, ok := constants.SupportedEtcdVersion[uint8(dummyKubernetesVersion.Minor())]
-	if !ok {
+	etcdVersion, _, err := constants.EtcdSupportedVersion(constants.SupportedEtcdVersion, dummyKubernetesVersionStr)
+	if err != nil {
 		t.Fatalf("cannot determine etcd version for Kubernetes version %s", dummyKubernetesVersionStr)
 	}
 	versionMapping := struct {
@@ -215,7 +198,7 @@ func TestConfigImagesListOutput(t *testing.T) {
 		PauseVersion   string
 		CoreDNSVersion string
 	}{
-		EtcdVersion:    etcdVersion,
+		EtcdVersion:    etcdVersion.String(),
 		KubeVersion:    "v" + dummyKubernetesVersionStr,
 		PauseVersion:   constants.PauseVersion,
 		CoreDNSVersion: constants.CoreDNSVersion,
@@ -223,87 +206,87 @@ func TestConfigImagesListOutput(t *testing.T) {
 
 	testcases := []struct {
 		name           string
-		cfg            kubeadmapiv1beta2.ClusterConfiguration
+		cfg            kubeadmapiv1.ClusterConfiguration
 		outputFormat   string
 		expectedOutput string
 	}{
 		{
 			name: "text output",
-			cfg: kubeadmapiv1beta2.ClusterConfiguration{
+			cfg: kubeadmapiv1.ClusterConfiguration{
 				KubernetesVersion: dummyKubernetesVersionStr,
 			},
 			outputFormat: "text",
-			expectedOutput: `k8s.gcr.io/kube-apiserver:{{.KubeVersion}}
-k8s.gcr.io/kube-controller-manager:{{.KubeVersion}}
-k8s.gcr.io/kube-scheduler:{{.KubeVersion}}
-k8s.gcr.io/kube-proxy:{{.KubeVersion}}
-k8s.gcr.io/pause:{{.PauseVersion}}
-k8s.gcr.io/etcd:{{.EtcdVersion}}
-k8s.gcr.io/coredns/coredns:{{.CoreDNSVersion}}
+			expectedOutput: `registry.k8s.io/kube-apiserver:{{.KubeVersion}}
+registry.k8s.io/kube-controller-manager:{{.KubeVersion}}
+registry.k8s.io/kube-scheduler:{{.KubeVersion}}
+registry.k8s.io/kube-proxy:{{.KubeVersion}}
+registry.k8s.io/coredns/coredns:{{.CoreDNSVersion}}
+registry.k8s.io/pause:{{.PauseVersion}}
+registry.k8s.io/etcd:{{.EtcdVersion}}
 `,
 		},
 		{
 			name: "JSON output",
-			cfg: kubeadmapiv1beta2.ClusterConfiguration{
+			cfg: kubeadmapiv1.ClusterConfiguration{
 				KubernetesVersion: dummyKubernetesVersionStr,
 			},
 			outputFormat: "json",
 			expectedOutput: `{
     "kind": "Images",
-    "apiVersion": "output.kubeadm.k8s.io/v1alpha1",
+    "apiVersion": "output.kubeadm.k8s.io/v1alpha3",
     "images": [
-        "k8s.gcr.io/kube-apiserver:{{.KubeVersion}}",
-        "k8s.gcr.io/kube-controller-manager:{{.KubeVersion}}",
-        "k8s.gcr.io/kube-scheduler:{{.KubeVersion}}",
-        "k8s.gcr.io/kube-proxy:{{.KubeVersion}}",
-        "k8s.gcr.io/pause:{{.PauseVersion}}",
-        "k8s.gcr.io/etcd:{{.EtcdVersion}}",
-        "k8s.gcr.io/coredns/coredns:{{.CoreDNSVersion}}"
+        "registry.k8s.io/kube-apiserver:{{.KubeVersion}}",
+        "registry.k8s.io/kube-controller-manager:{{.KubeVersion}}",
+        "registry.k8s.io/kube-scheduler:{{.KubeVersion}}",
+        "registry.k8s.io/kube-proxy:{{.KubeVersion}}",
+        "registry.k8s.io/coredns/coredns:{{.CoreDNSVersion}}",
+        "registry.k8s.io/pause:{{.PauseVersion}}",
+        "registry.k8s.io/etcd:{{.EtcdVersion}}"
     ]
 }
 `,
 		},
 		{
 			name: "YAML output",
-			cfg: kubeadmapiv1beta2.ClusterConfiguration{
+			cfg: kubeadmapiv1.ClusterConfiguration{
 				KubernetesVersion: dummyKubernetesVersionStr,
 			},
 			outputFormat: "yaml",
-			expectedOutput: `apiVersion: output.kubeadm.k8s.io/v1alpha1
+			expectedOutput: `apiVersion: output.kubeadm.k8s.io/v1alpha3
 images:
-- k8s.gcr.io/kube-apiserver:{{.KubeVersion}}
-- k8s.gcr.io/kube-controller-manager:{{.KubeVersion}}
-- k8s.gcr.io/kube-scheduler:{{.KubeVersion}}
-- k8s.gcr.io/kube-proxy:{{.KubeVersion}}
-- k8s.gcr.io/pause:{{.PauseVersion}}
-- k8s.gcr.io/etcd:{{.EtcdVersion}}
-- k8s.gcr.io/coredns/coredns:{{.CoreDNSVersion}}
+- registry.k8s.io/kube-apiserver:{{.KubeVersion}}
+- registry.k8s.io/kube-controller-manager:{{.KubeVersion}}
+- registry.k8s.io/kube-scheduler:{{.KubeVersion}}
+- registry.k8s.io/kube-proxy:{{.KubeVersion}}
+- registry.k8s.io/coredns/coredns:{{.CoreDNSVersion}}
+- registry.k8s.io/pause:{{.PauseVersion}}
+- registry.k8s.io/etcd:{{.EtcdVersion}}
 kind: Images
 `,
 		},
 		{
 			name: "go-template output",
-			cfg: kubeadmapiv1beta2.ClusterConfiguration{
+			cfg: kubeadmapiv1.ClusterConfiguration{
 				KubernetesVersion: dummyKubernetesVersionStr,
 			},
 			outputFormat: `go-template={{range .images}}{{.}}{{"\n"}}{{end}}`,
-			expectedOutput: `k8s.gcr.io/kube-apiserver:{{.KubeVersion}}
-k8s.gcr.io/kube-controller-manager:{{.KubeVersion}}
-k8s.gcr.io/kube-scheduler:{{.KubeVersion}}
-k8s.gcr.io/kube-proxy:{{.KubeVersion}}
-k8s.gcr.io/pause:{{.PauseVersion}}
-k8s.gcr.io/etcd:{{.EtcdVersion}}
-k8s.gcr.io/coredns/coredns:{{.CoreDNSVersion}}
+			expectedOutput: `registry.k8s.io/kube-apiserver:{{.KubeVersion}}
+registry.k8s.io/kube-controller-manager:{{.KubeVersion}}
+registry.k8s.io/kube-scheduler:{{.KubeVersion}}
+registry.k8s.io/kube-proxy:{{.KubeVersion}}
+registry.k8s.io/coredns/coredns:{{.CoreDNSVersion}}
+registry.k8s.io/pause:{{.PauseVersion}}
+registry.k8s.io/etcd:{{.EtcdVersion}}
 `,
 		},
 		{
 			name: "JSONPATH output",
-			cfg: kubeadmapiv1beta2.ClusterConfiguration{
+			cfg: kubeadmapiv1.ClusterConfiguration{
 				KubernetesVersion: dummyKubernetesVersionStr,
 			},
 			outputFormat: `jsonpath={range.images[*]}{@} {end}`,
-			expectedOutput: "k8s.gcr.io/kube-apiserver:{{.KubeVersion}} k8s.gcr.io/kube-controller-manager:{{.KubeVersion}} k8s.gcr.io/kube-scheduler:{{.KubeVersion}} " +
-				"k8s.gcr.io/kube-proxy:{{.KubeVersion}} k8s.gcr.io/pause:{{.PauseVersion}} k8s.gcr.io/etcd:{{.EtcdVersion}} k8s.gcr.io/coredns/coredns:{{.CoreDNSVersion}} ",
+			expectedOutput: "registry.k8s.io/kube-apiserver:{{.KubeVersion}} registry.k8s.io/kube-controller-manager:{{.KubeVersion}} registry.k8s.io/kube-scheduler:{{.KubeVersion}} " +
+				"registry.k8s.io/kube-proxy:{{.KubeVersion}} registry.k8s.io/coredns/coredns:{{.CoreDNSVersion}} registry.k8s.io/pause:{{.PauseVersion}} registry.k8s.io/etcd:{{.EtcdVersion}} ",
 		},
 	}
 
@@ -338,89 +321,6 @@ k8s.gcr.io/coredns/coredns:{{.CoreDNSVersion}}
 				t.Fatalf("unexpected output:\n|%s|\nexpected:\n|%s|\n", output.String(), tc.expectedOutput)
 			}
 		})
-	}
-}
-
-func TestImagesPull(t *testing.T) {
-	fcmd := fakeexec.FakeCmd{
-		CombinedOutputScript: []fakeexec.FakeAction{
-			func() ([]byte, []byte, error) { return nil, nil, nil },
-			func() ([]byte, []byte, error) { return nil, nil, nil },
-			func() ([]byte, []byte, error) { return nil, nil, nil },
-			func() ([]byte, []byte, error) { return nil, nil, nil },
-			func() ([]byte, []byte, error) { return nil, nil, nil },
-		},
-	}
-
-	fexec := fakeexec.FakeExec{
-		CommandScript: []fakeexec.FakeCommandAction{
-			func(cmd string, args ...string) exec.Cmd { return fakeexec.InitFakeCmd(&fcmd, cmd, args...) },
-			func(cmd string, args ...string) exec.Cmd { return fakeexec.InitFakeCmd(&fcmd, cmd, args...) },
-			func(cmd string, args ...string) exec.Cmd { return fakeexec.InitFakeCmd(&fcmd, cmd, args...) },
-			func(cmd string, args ...string) exec.Cmd { return fakeexec.InitFakeCmd(&fcmd, cmd, args...) },
-			func(cmd string, args ...string) exec.Cmd { return fakeexec.InitFakeCmd(&fcmd, cmd, args...) },
-		},
-		LookPathFunc: func(cmd string) (string, error) { return "/usr/bin/docker", nil },
-	}
-
-	containerRuntime, err := utilruntime.NewContainerRuntime(&fexec, constants.DefaultDockerCRISocket)
-	if err != nil {
-		t.Errorf("unexpected NewContainerRuntime error: %v", err)
-	}
-
-	images := []string{"a", "b", "c", "d", "a"}
-	for _, image := range images {
-		if err := containerRuntime.PullImage(image); err != nil {
-			t.Fatalf("expected nil but found %v", err)
-		}
-		fmt.Printf("[config/images] Pulled %s\n", image)
-	}
-
-	if fcmd.CombinedOutputCalls != len(images) {
-		t.Errorf("expected %d calls, got %d", len(images), fcmd.CombinedOutputCalls)
-	}
-}
-
-func TestMigrate(t *testing.T) {
-	cfg := []byte(dedent.Dedent(`
-		# This is intentionally testing an old API version. Sometimes this may be the latest version (if no old configs are supported).
-		apiVersion: kubeadm.k8s.io/v1beta1
-		kind: InitConfiguration
-	`))
-	configFile, cleanup := tempConfig(t, cfg)
-	defer cleanup()
-
-	var output bytes.Buffer
-	command := newCmdConfigMigrate(&output)
-	if err := command.Flags().Set("old-config", configFile); err != nil {
-		t.Fatalf("failed to set old-config flag")
-	}
-	newConfigPath := filepath.Join(filepath.Dir(configFile), "new-migrated-config")
-	if err := command.Flags().Set("new-config", newConfigPath); err != nil {
-		t.Fatalf("failed to set new-config flag")
-	}
-	if err := command.RunE(nil, nil); err != nil {
-		t.Fatalf("Error from running the migrate command: %v", err)
-	}
-	if _, err := configutil.LoadInitConfigurationFromFile(newConfigPath); err != nil {
-		t.Fatalf("Could not read output back into internal type: %v", err)
-	}
-}
-
-// Returns the name of the file created and a cleanup callback
-func tempConfig(t *testing.T, config []byte) (string, func()) {
-	t.Helper()
-	tmpDir, err := ioutil.TempDir("", "kubeadm-migration-test")
-	if err != nil {
-		t.Fatalf("Unable to create temporary directory: %v", err)
-	}
-	configFilePath := filepath.Join(tmpDir, "test-config-file")
-	if err := ioutil.WriteFile(configFilePath, config, 0644); err != nil {
-		os.RemoveAll(tmpDir)
-		t.Fatalf("Failed writing a config file: %v", err)
-	}
-	return configFilePath, func() {
-		os.RemoveAll(tmpDir)
 	}
 }
 
@@ -461,30 +361,21 @@ func TestNewCmdConfigPrintActionDefaults(t *testing.T) {
 			cmdProc:          newCmdConfigPrintInitDefaults,
 		},
 		{
-			name: "JoinConfiguration: No component configs",
+			name: "JoinConfiguration",
 			expectedKinds: []string{
 				constants.JoinConfigurationKind,
 			},
 			cmdProc: newCmdConfigPrintJoinDefaults,
 		},
 		{
-			name: "JoinConfiguration: KubeProxyConfiguration",
-			expectedKinds: []string{
-				constants.JoinConfigurationKind,
-				"KubeProxyConfiguration",
-			},
-			componentConfigs: "KubeProxyConfiguration",
-			cmdProc:          newCmdConfigPrintJoinDefaults,
+			name:          "ResetConfiguration",
+			expectedKinds: []string{constants.ResetConfigurationKind},
+			cmdProc:       newCmdConfigPrintResetDefaults,
 		},
 		{
-			name: "JoinConfiguration: KubeProxyConfiguration and KubeletConfiguration",
-			expectedKinds: []string{
-				constants.JoinConfigurationKind,
-				"KubeProxyConfiguration",
-				"KubeletConfiguration",
-			},
-			componentConfigs: "KubeProxyConfiguration,KubeletConfiguration",
-			cmdProc:          newCmdConfigPrintJoinDefaults,
+			name:          "UpgradeConfiguration",
+			expectedKinds: []string{constants.UpgradeConfigurationKind},
+			cmdProc:       newCmdConfigPrintUpgradeDefaults,
 		},
 	}
 
@@ -493,16 +384,18 @@ func TestNewCmdConfigPrintActionDefaults(t *testing.T) {
 			var output bytes.Buffer
 
 			command := test.cmdProc(&output)
-			if err := command.Flags().Set("component-configs", test.componentConfigs); err != nil {
-				t.Fatalf("failed to set component-configs flag")
+			if test.componentConfigs != "" {
+				if err := command.Flags().Set("component-configs", test.componentConfigs); err != nil {
+					t.Fatalf("failed to set component-configs flag")
+				}
 			}
 			if err := command.RunE(nil, nil); err != nil {
 				t.Fatalf("Error from running the print command: %v", err)
 			}
 
-			gvkmap, err := kubeadmutil.SplitYAMLDocuments(output.Bytes())
+			gvkmap, err := kubeadmutil.SplitConfigDocuments(output.Bytes())
 			if err != nil {
-				t.Fatalf("unexpected failure of SplitYAMLDocuments: %v", err)
+				t.Fatalf("unexpected failure of SplitConfigDocuments: %v", err)
 			}
 
 			gotKinds := []string{}
@@ -514,6 +407,373 @@ func TestNewCmdConfigPrintActionDefaults(t *testing.T) {
 
 			if !reflect.DeepEqual(gotKinds, test.expectedKinds) {
 				t.Fatalf("kinds not matching:\n\texpectedKinds: %v\n\tgotKinds: %v\n", test.expectedKinds, gotKinds)
+			}
+		})
+	}
+}
+
+func TestNewCmdConfigPrintActionDefaultsInvalidComponentConfigs(t *testing.T) {
+	var out bytes.Buffer
+	cmd := newCmdConfigPrintInitDefaults(&out)
+	if err := cmd.Flags().Set("component-configs", "UnknownConfiguration"); err != nil {
+		t.Fatalf("failed to set component-configs flag: %v", err)
+	}
+
+	err := cmd.RunE(nil, nil)
+	if err == nil {
+		t.Fatal("expected an error for an unsupported component config kind, got none")
+	}
+	if !strings.Contains(err.Error(), "--component-configs needs to contain some of") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("expected no output on error, got %q", out.String())
+	}
+}
+
+func TestNewCmdConfigSubcommands(t *testing.T) {
+	tests := []struct {
+		name     string
+		cmdProc  func() *cobra.Command
+		expected []string
+	}{
+		{
+			name:     "config",
+			cmdProc:  func() *cobra.Command { return newCmdConfig(io.Discard) },
+			expected: []string{"images", "migrate", "print", "validate"},
+		},
+		{
+			name:     "config print",
+			cmdProc:  func() *cobra.Command { return newCmdConfigPrint(io.Discard) },
+			expected: []string{"init-defaults", "join-defaults", "reset-defaults", "upgrade-defaults"},
+		},
+		{
+			name:     "config images",
+			cmdProc:  func() *cobra.Command { return newCmdConfigImages(io.Discard) },
+			expected: []string{"list", "pull"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := []string{}
+			for _, subCmd := range test.cmdProc().Commands() {
+				got = append(got, subCmd.Name())
+			}
+			sort.Strings(got)
+			if !reflect.DeepEqual(got, test.expected) {
+				t.Fatalf("subcommands not matching:\n\texpected: %v\n\tgot: %v\n", test.expected, got)
+			}
+		})
+	}
+}
+
+func TestNewCmdConfigMigrate(t *testing.T) {
+	oldConfigBytes, err := getDefaultNodeConfigBytes()
+	if err != nil {
+		t.Fatalf("failed to get the default join configuration: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	oldCfgPath := filepath.Join(tmpDir, "old-config.yaml")
+	if err := os.WriteFile(oldCfgPath, oldConfigBytes, 0644); err != nil {
+		t.Fatalf("failed to write the old config file: %v", err)
+	}
+	invalidCfgPath := filepath.Join(tmpDir, "invalid-config.yaml")
+	if err := os.WriteFile(invalidCfgPath, []byte(dedent.Dedent(`
+		apiVersion: kubeadm.k8s.io/v1beta4
+		kind: UnknownConfiguration`)), 0644); err != nil {
+		t.Fatalf("failed to write the invalid config file: %v", err)
+	}
+
+	tests := []struct {
+		name           string
+		oldCfgPath     string
+		writeNewConfig bool
+		expectError    bool
+	}{
+		{
+			name:        "--old-config is mandatory",
+			expectError: true,
+		},
+		{
+			name:        "old config file does not exist",
+			oldCfgPath:  filepath.Join(tmpDir, "missing-config.yaml"),
+			expectError: true,
+		},
+		{
+			name:       "print the migrated config to stdout",
+			oldCfgPath: oldCfgPath,
+		},
+		{
+			name:           "write the migrated config to a file",
+			oldCfgPath:     oldCfgPath,
+			writeNewConfig: true,
+		},
+		{
+			name:        "invalid old config",
+			oldCfgPath:  invalidCfgPath,
+			expectError: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := newCmdConfigMigrate(&out)
+
+			if test.oldCfgPath != "" {
+				if err := cmd.Flags().Set("old-config", test.oldCfgPath); err != nil {
+					t.Fatalf("failed to set old-config flag: %v", err)
+				}
+			}
+			newCfgPath := filepath.Join(t.TempDir(), "new-config.yaml")
+			if test.writeNewConfig {
+				if err := cmd.Flags().Set("new-config", newCfgPath); err != nil {
+					t.Fatalf("failed to set new-config flag: %v", err)
+				}
+			}
+
+			err := cmd.RunE(nil, nil)
+			if test.expectError {
+				if err == nil {
+					t.Fatal("expected an error, got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			migrated := out.String()
+			if test.writeNewConfig {
+				if out.Len() != 0 {
+					t.Errorf("expected no output when writing to a file, got %q", migrated)
+				}
+				migratedBytes, err := os.ReadFile(newCfgPath)
+				if err != nil {
+					t.Fatalf("failed to read the new config file: %v", err)
+				}
+				migrated = string(migratedBytes)
+			}
+			if !strings.Contains(migrated, "kind: "+constants.JoinConfigurationKind) {
+				t.Errorf("expected the migrated config to contain kind %s, got:\n%s", constants.JoinConfigurationKind, migrated)
+			}
+		})
+	}
+}
+
+func TestNewCmdConfigValidate(t *testing.T) {
+	validConfigBytes, err := getDefaultInitConfigBytes()
+	if err != nil {
+		t.Fatalf("failed to get the default init configuration: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	validCfgPath := filepath.Join(tmpDir, "valid-config.yaml")
+	if err := os.WriteFile(validCfgPath, validConfigBytes, 0644); err != nil {
+		t.Fatalf("failed to write the valid config file: %v", err)
+	}
+	invalidCfgPath := filepath.Join(tmpDir, "invalid-config.yaml")
+	if err := os.WriteFile(invalidCfgPath, []byte(dedent.Dedent(`
+		apiVersion: kubeadm.k8s.io/v1beta4
+		kind: ClusterConfiguration
+		kubernetesVersion: not-a-version`)), 0644); err != nil {
+		t.Fatalf("failed to write the invalid config file: %v", err)
+	}
+
+	tests := []struct {
+		name        string
+		cfgPath     string
+		expectError bool
+	}{
+		{
+			name:        "--config is mandatory",
+			expectError: true,
+		},
+		{
+			name:        "config file does not exist",
+			cfgPath:     filepath.Join(tmpDir, "missing-config.yaml"),
+			expectError: true,
+		},
+		{
+			name:    "valid config",
+			cfgPath: validCfgPath,
+		},
+		{
+			name:        "invalid config",
+			cfgPath:     invalidCfgPath,
+			expectError: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := newCmdConfigValidate(&out)
+			if test.cfgPath != "" {
+				if err := cmd.Flags().Set("config", test.cfgPath); err != nil {
+					t.Fatalf("failed to set config flag: %v", err)
+				}
+			}
+
+			err := cmd.RunE(nil, nil)
+			if test.expectError {
+				if err == nil {
+					t.Fatal("expected an error, got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if out.String() != "ok\n" {
+				t.Errorf("expected %q, got %q", "ok\n", out.String())
+			}
+		})
+	}
+}
+
+func TestNewCmdConfigImagesPull(t *testing.T) {
+	tests := []struct {
+		name         string
+		featureGates string
+		cfgPath      string
+		expectError  bool
+	}{
+		{
+			name:         "invalid feature gate",
+			featureGates: "UnknownFeatureGate=true",
+			expectError:  true,
+		},
+		{
+			name:        "config file does not exist",
+			cfgPath:     filepath.Join(t.TempDir(), "missing-config.yaml"),
+			expectError: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := newCmdConfigImagesPull()
+			if test.featureGates != "" {
+				if err := cmd.PersistentFlags().Set("feature-gates", test.featureGates); err != nil {
+					t.Fatalf("failed to set feature-gates flag: %v", err)
+				}
+			}
+			if test.cfgPath != "" {
+				if err := cmd.PersistentFlags().Set("config", test.cfgPath); err != nil {
+					t.Fatalf("failed to set config flag: %v", err)
+				}
+			}
+
+			err := cmd.RunE(nil, nil)
+			if test.expectError && err == nil {
+				t.Fatal("expected an error, got none")
+			}
+			if !test.expectError && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestNewCmdConfigImagesList(t *testing.T) {
+	tests := []struct {
+		name         string
+		featureGates string
+		cfgPath      string
+		outputFormat string
+		expectError  bool
+	}{
+		{
+			name:         "invalid feature gate",
+			featureGates: "UnknownFeatureGate=true",
+			expectError:  true,
+		},
+		{
+			name:        "config file does not exist",
+			cfgPath:     filepath.Join(t.TempDir(), "missing-config.yaml"),
+			expectError: true,
+		},
+		{
+			name:         "valid defaults with text output",
+			outputFormat: "text",
+		},
+		{
+			name:         "unsupported output format",
+			outputFormat: "not-a-format",
+			expectError:  true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			mockVersion := constants.MinimumControlPlaneVersion.String()
+			cmd := newCmdConfigImagesList(&out, &mockVersion)
+			if test.featureGates != "" {
+				if err := cmd.PersistentFlags().Set("feature-gates", test.featureGates); err != nil {
+					t.Fatalf("failed to set feature-gates flag: %v", err)
+				}
+			}
+			if test.cfgPath != "" {
+				if err := cmd.PersistentFlags().Set("config", test.cfgPath); err != nil {
+					t.Fatalf("failed to set config flag: %v", err)
+				}
+			}
+			if test.outputFormat != "" {
+				if err := cmd.Flags().Set("output", test.outputFormat); err != nil {
+					t.Fatalf("failed to set output flag: %v", err)
+				}
+			}
+
+			err := cmd.RunE(nil, nil)
+			if test.expectError && err == nil {
+				t.Fatal("expected an error, got none")
+			}
+			if !test.expectError && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestPullControlPlaneImages(t *testing.T) {
+	tests := []struct {
+		name        string
+		pullErr     error
+		expectError bool
+	}{
+		{
+			name: "all images pulled",
+		},
+		{
+			name:        "pull failure",
+			pullErr:     fmt.Errorf("pull failed"),
+			expectError: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fakeRuntime := utilruntime.NewContainerRuntime("/var/run/containerd/containerd.sock")
+			fakeImpl := &utilruntime.FakeImpl{}
+			fakeImpl.PullImageReturns("", test.pullErr)
+			fakeRuntime.SetImpl(fakeImpl)
+
+			cfg := &kubeadmapi.ClusterConfiguration{
+				KubernetesVersion: constants.MinimumControlPlaneVersion.String(),
+			}
+			err := PullControlPlaneImages(fakeRuntime, cfg)
+			if test.expectError {
+				if err == nil {
+					t.Fatal("expected an error, got none")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
 		})
 	}

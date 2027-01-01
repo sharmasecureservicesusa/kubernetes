@@ -22,25 +22,32 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	resourceapi "k8s.io/api/resource/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/clock"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/admission"
 	quota "k8s.io/apiserver/pkg/quota/v1"
 	"k8s.io/apiserver/pkg/quota/v1/generic"
 	"k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/utils/clock"
+
+	resourcehelper "k8s.io/component-helpers/resource"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	k8s_api_v1 "k8s.io/kubernetes/pkg/apis/core/v1"
 	"k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	"k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	"k8s.io/kubernetes/pkg/features"
+	schedutil "k8s.io/kubernetes/pkg/scheduler/util"
 )
 
 // the name used for object count quota
 var podObjectCountName = generic.ObjectCountQuotaResourceNameFor(corev1.SchemeGroupVersion.WithResource("pods").GroupResource())
+var resourceRequestsDeviceClassPrefix = corev1.DefaultResourceRequestsPrefix + resourceapi.ResourceDeviceClassPrefix
 
 // podResources are the set of resources managed by quota associated with pods.
 var podResources = []corev1.ResourceName{
@@ -80,8 +87,15 @@ func maskResourceWithPrefix(resource corev1.ResourceName, prefix string) corev1.
 // has the quota related resource prefix.
 func isExtendedResourceNameForQuota(name corev1.ResourceName) bool {
 	// As overcommit is not supported by extended resources for now,
-	// only quota objects in format of "requests.resourceName" is allowed.
-	return !helper.IsNativeResource(name) && strings.HasPrefix(string(name), corev1.DefaultResourceRequestsPrefix)
+	// quota objects in format of "requests.resourceName" is allowed
+	nonNative := !helper.IsNativeResource(name)
+	// allow the implicit extended resource name in the format of
+	// requests.deviceclass.resource.kubernetes.io/device-class-name
+	implicitExtendedResource := strings.HasPrefix(string(name), resourceRequestsDeviceClassPrefix)
+	// name starts with 'requests.'
+	isQuotaRequest := strings.HasPrefix(string(name), corev1.DefaultResourceRequestsPrefix)
+
+	return (nonNative || implicitExtendedResource) && isQuotaRequest
 }
 
 // NOTE: it was a mistake, but if a quota tracks cpu or memory related resources,
@@ -125,17 +139,35 @@ func (p *podEvaluator) Constraints(required []corev1.ResourceName, item runtime.
 	// validation with resource counting, but we did this before QoS was even defined.
 	// let's not make that mistake again with other resources now that QoS is defined.
 	requiredSet := quota.ToSet(required).Intersection(validationSet)
-	missingSet := sets.NewString()
-	for i := range pod.Spec.Containers {
-		enforcePodContainerConstraints(&pod.Spec.Containers[i], requiredSet, missingSet)
+	// When PodLevelResources is enabled, CPU/memory requests or limits specified at the
+	// pod level satisfy the corresponding quota constraint for the whole pod; any
+	// remaining required resources must still be specified on every container.
+	if feature.DefaultFeatureGate.Enabled(features.PodLevelResources) && pod.Spec.Resources != nil {
+		podUsage := podComputeUsageHelper(pod.Spec.Resources.Requests, pod.Spec.Resources.Limits)
+		requiredSet = requiredSet.Difference(quota.ToSet(quota.ResourceNames(podUsage)))
 	}
-	for i := range pod.Spec.InitContainers {
-		enforcePodContainerConstraints(&pod.Spec.InitContainers[i], requiredSet, missingSet)
-	}
-	if len(missingSet) == 0 {
+	if requiredSet.Len() == 0 {
 		return nil
 	}
-	return fmt.Errorf("must specify %s", strings.Join(missingSet.List(), ","))
+	missingSetResourceToContainerNames := make(map[string]sets.String)
+	for i := range pod.Spec.Containers {
+		enforcePodContainerConstraints(&pod.Spec.Containers[i], requiredSet, missingSetResourceToContainerNames)
+	}
+	for i := range pod.Spec.InitContainers {
+		enforcePodContainerConstraints(&pod.Spec.InitContainers[i], requiredSet, missingSetResourceToContainerNames)
+	}
+	if len(missingSetResourceToContainerNames) == 0 {
+		return nil
+	}
+	var resources = sets.NewString()
+	for resource := range missingSetResourceToContainerNames {
+		resources.Insert(resource)
+	}
+	var errorMessages = make([]string, 0, len(missingSetResourceToContainerNames))
+	for _, resource := range resources.List() {
+		errorMessages = append(errorMessages, fmt.Sprintf("%s for: %s", resource, strings.Join(missingSetResourceToContainerNames[resource].List(), ",")))
+	}
+	return fmt.Errorf("must specify %s", strings.Join(errorMessages, "; "))
 }
 
 // GroupResource that this evaluator tracks
@@ -146,8 +178,64 @@ func (p *podEvaluator) GroupResource() schema.GroupResource {
 // Handles returns true if the evaluator should handle the specified attributes.
 func (p *podEvaluator) Handles(a admission.Attributes) bool {
 	op := a.GetOperation()
-	if op == admission.Create {
-		return true
+	switch a.GetSubresource() {
+	case "":
+		if op == admission.Update {
+			pod, err1 := toExternalPodOrError(a.GetObject())
+			oldPod, err2 := toExternalPodOrError(a.GetOldObject())
+			if err1 != nil || err2 != nil {
+				return false
+			}
+			// when scope changed
+			if IsTerminating(oldPod) != IsTerminating(pod) {
+				return true
+			}
+		}
+		return op == admission.Create
+	case "resize":
+		return op == admission.Update
+	case "status":
+		if op == admission.Update {
+			pod, err1 := toExternalPodOrError(a.GetObject())
+			oldPod, err2 := toExternalPodOrError(a.GetOldObject())
+			if err1 != nil || err2 != nil {
+				return false
+			}
+			return len(pod.Status.ExtraNodeAllocatableResources) > 0 &&
+				!apiequality.Semantic.DeepEqual(oldPod.Status.ExtraNodeAllocatableResources, pod.Status.ExtraNodeAllocatableResources)
+		}
+		return false
+	case "dynamic":
+		if op != admission.Update {
+			return false
+		}
+		pod, err1 := toExternalPodOrError(a.GetObject())
+		oldPod, err2 := toExternalPodOrError(a.GetOldObject())
+		if err1 != nil || err2 != nil {
+			return true
+		}
+		// Updates that don't change usage or scope aren't charged, as on the main resource, so a
+		// pod that predates a quota's constraints can still get e.g. an image update.
+		return IsTerminating(oldPod) != IsTerminating(pod) || resourcesChanged(oldPod, pod) || containersAdded(oldPod, pod)
+	default:
+		return false
+	}
+}
+
+// resourcesChanged returns true if the pod's total requests or limits changed.
+func resourcesChanged(oldPod, pod *corev1.Pod) bool {
+	opts := podResourcesOptions()
+	return !quota.Equals(resourcehelper.PodRequests(oldPod, opts), resourcehelper.PodRequests(pod, opts)) ||
+		!quota.Equals(resourcehelper.PodLimits(oldPod, opts), resourcehelper.PodLimits(pod, opts))
+}
+
+// containersAdded returns true if pod has a container that oldPod doesn't. Added containers must
+// meet the quota's per-container constraints even if the totals don't change.
+func containersAdded(oldPod, pod *corev1.Pod) bool {
+	for pair := range podutil.ContainerPairs(pod, oldPod, podutil.Containers) {
+		if pair.Old == nil {
+			return true
+		}
 	}
 	return false
 }
@@ -190,7 +278,7 @@ func (p *podEvaluator) MatchingScopes(item runtime.Object, scopeSelectors []core
 }
 
 // UncoveredQuotaScopes takes the input matched scopes which are limited by configuration and the matched quota scopes.
-// It returns the scopes which are in limited scopes but dont have a corresponding covering quota scope
+// It returns the scopes which are in limited scopes but don't have a corresponding covering quota scope
 func (p *podEvaluator) UncoveredQuotaScopes(limitedScopes []corev1.ScopedResourceSelectorRequirement, matchedQuotaScopes []corev1.ScopedResourceSelectorRequirement) ([]corev1.ScopedResourceSelectorRequirement, error) {
 	uncoveredScopes := []corev1.ScopedResourceSelectorRequirement{}
 	for _, selector := range limitedScopes {
@@ -225,14 +313,21 @@ var _ quota.Evaluator = &podEvaluator{}
 
 // enforcePodContainerConstraints checks for required resources that are not set on this container and
 // adds them to missingSet.
-func enforcePodContainerConstraints(container *corev1.Container, requiredSet, missingSet sets.String) {
+func enforcePodContainerConstraints(container *corev1.Container, requiredSet sets.String, missingSetResourceToContainerNames map[string]sets.String) {
 	requests := container.Resources.Requests
 	limits := container.Resources.Limits
 	containerUsage := podComputeUsageHelper(requests, limits)
 	containerSet := quota.ToSet(quota.ResourceNames(containerUsage))
 	if !containerSet.Equal(requiredSet) {
-		difference := requiredSet.Difference(containerSet)
-		missingSet.Insert(difference.List()...)
+		if difference := requiredSet.Difference(containerSet); difference.Len() != 0 {
+			for _, diff := range difference.List() {
+				if _, ok := missingSetResourceToContainerNames[diff]; !ok {
+					missingSetResourceToContainerNames[diff] = sets.NewString(container.Name)
+				} else {
+					missingSetResourceToContainerNames[diff].Insert(container.Name)
+				}
+			}
+		}
 	}
 }
 
@@ -268,7 +363,7 @@ func podComputeUsageHelper(requests corev1.ResourceList, limits corev1.ResourceL
 			result[maskResourceWithPrefix(resource, corev1.DefaultResourceRequestsPrefix)] = request
 		}
 		// for extended resources
-		if helper.IsExtendedResourceName(resource) {
+		if schedutil.IsDRAExtendedResourceName(resource) {
 			// only quota objects in format of "requests.resourceName" is allowed for extended resource.
 			result[maskResourceWithPrefix(resource, corev1.DefaultResourceRequestsPrefix)] = request
 		}
@@ -300,14 +395,19 @@ func podMatchesScopeFunc(selector corev1.ScopedResourceSelectorRequirement, obje
 	}
 	switch selector.ScopeName {
 	case corev1.ResourceQuotaScopeTerminating:
-		return isTerminating(pod), nil
+		return IsTerminating(pod), nil
 	case corev1.ResourceQuotaScopeNotTerminating:
-		return !isTerminating(pod), nil
+		return !IsTerminating(pod), nil
 	case corev1.ResourceQuotaScopeBestEffort:
 		return isBestEffort(pod), nil
 	case corev1.ResourceQuotaScopeNotBestEffort:
 		return !isBestEffort(pod), nil
 	case corev1.ResourceQuotaScopePriorityClass:
+		if selector.Operator == corev1.ScopeSelectorOpExists {
+			// This is just checking for existence of a priorityClass on the pod,
+			// no need to take the overhead of selector parsing/evaluation.
+			return len(pod.Spec.PriorityClassName) != 0, nil
+		}
 		return podMatchesSelector(pod, selector)
 	case corev1.ResourceQuotaScopeCrossNamespacePodAffinity:
 		return usesCrossNamespacePodAffinity(pod), nil
@@ -317,8 +417,8 @@ func podMatchesScopeFunc(selector corev1.ScopedResourceSelectorRequirement, obje
 
 // PodUsageFunc returns the quota usage for a pod.
 // A pod is charged for quota if the following are not true.
-//  - pod has a terminal phase (failed or succeeded)
-//  - pod has been marked for deletion and grace period has expired
+//   - pod has a terminal phase (failed or succeeded)
+//   - pod has been marked for deletion and grace period has expired
 func PodUsageFunc(obj runtime.Object, clock clock.Clock) (corev1.ResourceList, error) {
 	pod, err := toExternalPodOrError(obj)
 	if err != nil {
@@ -339,34 +439,30 @@ func PodUsageFunc(obj runtime.Object, clock clock.Clock) (corev1.ResourceList, e
 		return result, nil
 	}
 
-	requests := corev1.ResourceList{}
-	limits := corev1.ResourceList{}
-	// TODO: ideally, we have pod level requests and limits in the future.
-	for i := range pod.Spec.Containers {
-		requests = quota.Add(requests, pod.Spec.Containers[i].Resources.Requests)
-		limits = quota.Add(limits, pod.Spec.Containers[i].Resources.Limits)
-	}
-	// InitContainers are run sequentially before other containers start, so the highest
-	// init container resource is compared against the sum of app containers to determine
-	// the effective usage for both requests and limits.
-	for i := range pod.Spec.InitContainers {
-		requests = quota.Max(requests, pod.Spec.InitContainers[i].Resources.Requests)
-		limits = quota.Max(limits, pod.Spec.InitContainers[i].Resources.Limits)
-	}
+	opts := podResourcesOptions()
+	requests := resourcehelper.PodRequests(pod, opts)
+	limits := resourcehelper.PodLimits(pod, opts)
 
-	if feature.DefaultFeatureGate.Enabled(features.PodOverhead) {
-		requests = quota.Add(requests, pod.Spec.Overhead)
-		limits = quota.Add(limits, pod.Spec.Overhead)
-	}
 	result = quota.Add(result, podComputeUsageHelper(requests, limits))
 	return result, nil
+}
+
+func podResourcesOptions() resourcehelper.PodResourcesOptions {
+	return resourcehelper.PodResourcesOptions{
+		UseStatusResources: true,
+		// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
+		SkipPodLevelResources:                          !feature.DefaultFeatureGate.Enabled(features.PodLevelResources),
+		InPlacePodLevelResourcesVerticalScalingEnabled: feature.DefaultFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling),
+		// Not gated, so pods that carry the field stay charged when the feature is disabled.
+		UseExtraNodeAllocatableResources: true,
+	}
 }
 
 func isBestEffort(pod *corev1.Pod) bool {
 	return qos.GetPodQOS(pod) == corev1.PodQOSBestEffort
 }
 
-func isTerminating(pod *corev1.Pod) bool {
+func IsTerminating(pod *corev1.Pod) bool {
 	if pod.Spec.ActiveDeadlineSeconds != nil && *pod.Spec.ActiveDeadlineSeconds >= int64(0) {
 		return true
 	}
@@ -411,9 +507,6 @@ func crossNamespaceWeightedPodAffinityTerms(terms []corev1.WeightedPodAffinityTe
 }
 
 func usesCrossNamespacePodAffinity(pod *corev1.Pod) bool {
-	if !feature.DefaultFeatureGate.Enabled(features.PodAffinityNamespaceSelector) {
-		return false
-	}
 	if pod == nil || pod.Spec.Affinity == nil {
 		return false
 	}

@@ -18,13 +18,12 @@ package defaultingressclass
 
 import (
 	"context"
-	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	networkingv1beta1 "k8s.io/api/networking/v1beta1"
-	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/admission"
 	admissiontesting "k8s.io/apiserver/pkg/admission/testing"
@@ -32,7 +31,7 @@ import (
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/apis/networking"
 	"k8s.io/kubernetes/pkg/controller"
-	utilpointer "k8s.io/utils/pointer"
+	"k8s.io/utils/ptr"
 )
 
 func TestAdmission(t *testing.T) {
@@ -43,7 +42,7 @@ func TestAdmission(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "default1",
 			Annotations: map[string]string{
-				networkingv1beta1.AnnotationIsDefaultIngressClass: "true",
+				networkingv1.AnnotationIsDefaultIngressClass: "true",
 			},
 		},
 	}
@@ -51,7 +50,7 @@ func TestAdmission(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "default2",
 			Annotations: map[string]string{
-				networkingv1beta1.AnnotationIsDefaultIngressClass: "true",
+				networkingv1.AnnotationIsDefaultIngressClass: "true",
 			},
 		},
 	}
@@ -63,7 +62,7 @@ func TestAdmission(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "nondefault1",
 			Annotations: map[string]string{
-				networkingv1beta1.AnnotationIsDefaultIngressClass: "false",
+				networkingv1.AnnotationIsDefaultIngressClass: "false",
 			},
 		},
 	}
@@ -84,7 +83,32 @@ func TestAdmission(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "nondefault2",
 			Annotations: map[string]string{
-				networkingv1beta1.AnnotationIsDefaultIngressClass: "",
+				networkingv1.AnnotationIsDefaultIngressClass: "",
+			},
+		},
+	}
+
+	defaultClassWithCreateTime1 := &networkingv1.IngressClass{
+		TypeMeta: metav1.TypeMeta{
+			Kind: "IngressClass",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "default1",
+			CreationTimestamp: metav1.NewTime(time.Date(2022, time.Month(1), 1, 0, 0, 0, 1, time.UTC)),
+			Annotations: map[string]string{
+				networkingv1.AnnotationIsDefaultIngressClass: "true",
+			},
+		},
+	}
+	defaultClassWithCreateTime2 := &networkingv1.IngressClass{
+		TypeMeta: metav1.TypeMeta{
+			Kind: "IngressClass",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "default2",
+			CreationTimestamp: metav1.NewTime(time.Date(2022, time.Month(1), 1, 0, 0, 0, 0, time.UTC)),
+			Annotations: map[string]string{
+				networkingv1.AnnotationIsDefaultIngressClass: "true",
 			},
 		},
 	}
@@ -110,47 +134,55 @@ func TestAdmission(t *testing.T) {
 			classes:         []*networkingv1.IngressClass{defaultClass1, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
 			classField:      nil,
 			classAnnotation: nil,
-			expectedClass:   utilpointer.StringPtr(defaultClass1.Name),
+			expectedClass:   ptr.To(defaultClass1.Name),
 			expectedError:   nil,
 		},
 		{
 			name:            "one default, no modification of Ingress with class field=''",
 			classes:         []*networkingv1.IngressClass{defaultClass1, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
-			classField:      utilpointer.StringPtr(""),
+			classField:      ptr.To(""),
 			classAnnotation: nil,
-			expectedClass:   utilpointer.StringPtr(""),
+			expectedClass:   ptr.To(""),
 			expectedError:   nil,
 		},
 		{
 			name:            "one default, no modification of Ingress with class field='foo'",
 			classes:         []*networkingv1.IngressClass{defaultClass1, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
-			classField:      utilpointer.StringPtr("foo"),
+			classField:      ptr.To("foo"),
 			classAnnotation: nil,
-			expectedClass:   utilpointer.StringPtr("foo"),
+			expectedClass:   ptr.To("foo"),
 			expectedError:   nil,
 		},
 		{
 			name:            "one default, no modification of Ingress with class annotation='foo'",
 			classes:         []*networkingv1.IngressClass{defaultClass1, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
 			classField:      nil,
-			classAnnotation: utilpointer.StringPtr("foo"),
+			classAnnotation: ptr.To("foo"),
 			expectedClass:   nil,
 			expectedError:   nil,
 		},
 		{
-			name:            "two defaults, error with Ingress with class field=nil",
+			name:            "two defaults with the same creation time, choose the one with the lower name",
 			classes:         []*networkingv1.IngressClass{defaultClass1, defaultClass2, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
 			classField:      nil,
 			classAnnotation: nil,
-			expectedClass:   nil,
-			expectedError:   errors.NewForbidden(networkingv1.Resource("ingresses"), "testing", errors.NewInternalError(fmt.Errorf("2 default IngressClasses were found, only 1 allowed"))),
+			expectedClass:   ptr.To(defaultClass1.Name),
+			expectedError:   nil,
 		},
 		{
 			name:            "two defaults, no modification with Ingress with class field=''",
 			classes:         []*networkingv1.IngressClass{defaultClass1, defaultClass2, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
-			classField:      utilpointer.StringPtr(""),
+			classField:      ptr.To(""),
 			classAnnotation: nil,
-			expectedClass:   utilpointer.StringPtr(""),
+			expectedClass:   ptr.To(""),
+			expectedError:   nil,
+		},
+		{
+			name:            "two defaults, choose the one with the newer creation time",
+			classes:         []*networkingv1.IngressClass{defaultClassWithCreateTime1, defaultClassWithCreateTime2, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
+			classField:      nil,
+			classAnnotation: nil,
+			expectedClass:   ptr.To(defaultClassWithCreateTime1.Name),
 			expectedError:   nil,
 		},
 	}

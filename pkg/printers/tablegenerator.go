@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/klog/v2"
 )
 
 // GenerateOptions encapsulates attributes for table generation.
@@ -110,13 +111,11 @@ func (h *HumanReadableGenerator) GenerateTable(obj runtime.Object, options Gener
 	}
 	if m, err := meta.ListAccessor(obj); err == nil {
 		table.ResourceVersion = m.GetResourceVersion()
-		table.SelfLink = m.GetSelfLink()
 		table.Continue = m.GetContinue()
 		table.RemainingItemCount = m.GetRemainingItemCount()
 	} else {
 		if m, err := meta.CommonAccessor(obj); err == nil {
 			table.ResourceVersion = m.GetResourceVersion()
-			table.SelfLink = m.GetSelfLink()
 		}
 	}
 	return table, nil
@@ -127,7 +126,7 @@ func (h *HumanReadableGenerator) GenerateTable(obj runtime.Object, options Gener
 func (h *HumanReadableGenerator) TableHandler(columnDefinitions []metav1.TableColumnDefinition, printFunc interface{}) error {
 	printFuncValue := reflect.ValueOf(printFunc)
 	if err := ValidateRowPrintHandlerFunc(printFuncValue); err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to register print function: %v", err))
+		utilruntime.HandleErrorWithLogger(klog.Background(), err, "Unable to register print function")
 		return err
 	}
 	entry := &handlerEntry{
@@ -138,7 +137,7 @@ func (h *HumanReadableGenerator) TableHandler(columnDefinitions []metav1.TableCo
 	objType := printFuncValue.Type().In(0)
 	if _, ok := h.handlerMap[objType]; ok {
 		err := fmt.Errorf("registered duplicate printer for %v", objType)
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(klog.Background(), err, "Registering print function failed")
 		return err
 	}
 	h.handlerMap[objType] = entry
@@ -148,7 +147,9 @@ func (h *HumanReadableGenerator) TableHandler(columnDefinitions []metav1.TableCo
 // ValidateRowPrintHandlerFunc validates print handler signature.
 // printFunc is the function that will be called to print an object.
 // It must be of the following type:
-//  func printFunc(object ObjectType, options GenerateOptions) ([]metav1.TableRow, error)
+//
+//	func printFunc(object ObjectType, options GenerateOptions) ([]metav1.TableRow, error)
+//
 // where ObjectType is the type of the object that will be printed, and the first
 // return value is an array of rows, with each row containing a number of cells that
 // match the number of columns defined for that printer function.

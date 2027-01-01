@@ -1,14 +1,11 @@
 # See the OWNERS docs at https://go.k8s.io/owners
 
 approvers:
-- wojtek-t
-- bowei
-- andrewsykim
-- cheftako
+  - sig-cloud-provider-leads
+  - wojtek-t
+  - bowei
 reviewers:
-- wojtek-t
-- andrewsykim
-- cheftako
-
+  - wojtek-t
 emeritus_approvers:
-- gmarek
+  - gmarek
+  - andrewsykim

@@ -22,11 +22,14 @@ import (
 	utilversion "k8s.io/apimachinery/pkg/util/version"
 )
 
-// Driver is a description of a CSI Driver, defined by an enpoint and the
+// Driver is a description of a CSI Driver, defined by an endpoint and the
 // highest CSI version supported
 type Driver struct {
 	endpoint                string
 	highestSupportedVersion *utilversion.Version
+	// nodeInfoFromController is true if the CSI controller reports the topology
+	// and volume attachment limit of this driver through ControllerGetNodeInfo.
+	nodeInfoFromController bool
 }
 
 // DriversStore holds a list of CSI Drivers
@@ -76,4 +79,16 @@ func (s *DriversStore) Clear() {
 	defer s.Unlock()
 
 	s.store = store{}
+}
+
+// List returns the names of all registered CSI drivers.
+func (s *DriversStore) List() []string {
+	s.RLock()
+	defer s.RUnlock()
+
+	names := make([]string, 0, len(s.store))
+	for name := range s.store {
+		names = append(names, name)
+	}
+	return names
 }

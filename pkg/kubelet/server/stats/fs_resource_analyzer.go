@@ -17,15 +17,19 @@ limitations under the License.
 package stats
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/record"
 
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 )
 
 type statCache map[types.UID]*volumeStatCalculator
@@ -42,43 +46,49 @@ type fsResourceAnalyzer struct {
 	cachedVolumeStats atomic.Value
 	startOnce         sync.Once
 	eventRecorder     record.EventRecorder
+	actuatedState     state.Reader
 }
 
 var _ fsResourceAnalyzerInterface = &fsResourceAnalyzer{}
 
 // newFsResourceAnalyzer returns a new fsResourceAnalyzer implementation
-func newFsResourceAnalyzer(statsProvider Provider, calcVolumePeriod time.Duration, eventRecorder record.EventRecorder) *fsResourceAnalyzer {
+func newFsResourceAnalyzer(statsProvider Provider, calcVolumePeriod time.Duration, eventRecorder record.EventRecorder, actuatedState state.Reader) *fsResourceAnalyzer {
 	r := &fsResourceAnalyzer{
 		statsProvider: statsProvider,
 		calcPeriod:    calcVolumePeriod,
 		eventRecorder: eventRecorder,
+		actuatedState: actuatedState,
 	}
 	r.cachedVolumeStats.Store(make(statCache))
 	return r
 }
 
 // Start eager background caching of volume stats.
-func (s *fsResourceAnalyzer) Start() {
+func (s *fsResourceAnalyzer) Start(ctx context.Context) {
+	logger := klog.FromContext(ctx)
 	s.startOnce.Do(func() {
 		if s.calcPeriod <= 0 {
-			klog.InfoS("Volume stats collection disabled")
+			logger.Info("Volume stats collection disabled")
 			return
 		}
-		klog.InfoS("Starting FS ResourceAnalyzer")
-		go wait.Forever(func() { s.updateCachedPodVolumeStats() }, s.calcPeriod)
+		logger.Info("Starting FS ResourceAnalyzer")
+		go wait.Forever(func() { s.updateCachedPodVolumeStats(logger) }, s.calcPeriod)
 	})
 }
 
 // updateCachedPodVolumeStats calculates and caches the PodVolumeStats for every Pod known to the kubelet.
-func (s *fsResourceAnalyzer) updateCachedPodVolumeStats() {
+func (s *fsResourceAnalyzer) updateCachedPodVolumeStats(logger klog.Logger) {
 	oldCache := s.cachedVolumeStats.Load().(statCache)
 	newCache := make(statCache)
 
 	// Copy existing entries to new map, creating/starting new entries for pods missing from the cache
 	for _, pod := range s.statsProvider.GetPods() {
 		if value, found := oldCache[pod.GetUID()]; !found {
-			newCache[pod.GetUID()] = newVolumeStatCalculator(s.statsProvider, s.calcPeriod, pod, s.eventRecorder).StartOnce()
+			newCache[pod.GetUID()] = newVolumeStatCalculator(s.statsProvider, s.calcPeriod, pod, s.eventRecorder, s.actuatedState).StartOnce(logger)
 		} else {
+			if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) {
+				value.SetPod(pod)
+			}
 			newCache[pod.GetUID()] = value
 		}
 	}

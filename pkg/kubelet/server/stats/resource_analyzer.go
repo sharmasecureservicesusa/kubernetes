@@ -17,13 +17,16 @@ limitations under the License.
 package stats
 
 import (
-	"k8s.io/client-go/tools/record"
+	"context"
 	"time"
+
+	"k8s.io/client-go/tools/record"
+	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
 )
 
 // ResourceAnalyzer provides statistics on node resource consumption
 type ResourceAnalyzer interface {
-	Start()
+	Start(context.Context)
 
 	fsResourceAnalyzerInterface
 	SummaryProvider
@@ -38,13 +41,13 @@ type resourceAnalyzer struct {
 var _ ResourceAnalyzer = &resourceAnalyzer{}
 
 // NewResourceAnalyzer returns a new ResourceAnalyzer
-func NewResourceAnalyzer(statsProvider Provider, calVolumeFrequency time.Duration, eventRecorder record.EventRecorder) ResourceAnalyzer {
-	fsAnalyzer := newFsResourceAnalyzer(statsProvider, calVolumeFrequency, eventRecorder)
-	summaryProvider := NewSummaryProvider(statsProvider)
+func NewResourceAnalyzer(ctx context.Context, statsProvider Provider, calVolumeFrequency time.Duration, eventRecorder record.EventRecorder, actuatedState state.Reader) ResourceAnalyzer {
+	fsAnalyzer := newFsResourceAnalyzer(statsProvider, calVolumeFrequency, eventRecorder, actuatedState)
+	summaryProvider := NewSummaryProvider(ctx, statsProvider)
 	return &resourceAnalyzer{fsAnalyzer, summaryProvider}
 }
 
 // Start starts background functions necessary for the ResourceAnalyzer to function
-func (ra *resourceAnalyzer) Start() {
-	ra.fsResourceAnalyzer.Start()
+func (ra *resourceAnalyzer) Start(ctx context.Context) {
+	ra.fsResourceAnalyzer.Start(ctx)
 }

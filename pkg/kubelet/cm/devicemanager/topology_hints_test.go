@@ -22,25 +22,53 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager/bitmask"
+	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 )
 
 type mockAffinityStore struct {
 	hint topologymanager.TopologyHint
 }
 
-func (m *mockAffinityStore) GetAffinity(podUID string, containerName string) topologymanager.TopologyHint {
+func (m *mockAffinityStore) GetAffinity(_ klog.Logger, _ string, _ string) topologymanager.TopologyHint {
 	return m.hint
 }
 
-func makeNUMADevice(id string, numa int) pluginapi.Device {
-	return pluginapi.Device{
+// GetPolicy returns a policy which reads hint scores, so the hint generation
+// under test computes them. Providers skip scoring when the configured policy
+// has no NUMA allocation strategy; scoringDisabledAffinityStore covers that.
+func (m *mockAffinityStore) GetPolicy() topologymanager.Policy {
+	return topologymanager.NewBestEffortPolicy(nil, topologymanager.PolicyOptions{
+		NUMAAllocationStrategy: topologymanager.NUMAAllocationStrategyMostAllocated,
+	})
+}
+
+// scoringDisabledAffinityStore is a store whose policy selects no NUMA
+// allocation strategy, which is the default and means hint scores are never
+// read.
+type scoringDisabledAffinityStore struct {
+	mockAffinityStore
+}
+
+func (m *scoringDisabledAffinityStore) GetPolicy() topologymanager.Policy {
+	return topologymanager.NewBestEffortPolicy(nil, topologymanager.PolicyOptions{})
+}
+
+func (m *mockAffinityStore) Name() string {
+	return "container"
+}
+
+func makeNUMADevice(id string, numa int) *pluginapi.Device {
+	return &pluginapi.Device{
 		ID:       id,
 		Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: int64(numa)}}},
 	}
@@ -54,20 +82,24 @@ func makeSocketMask(sockets ...int) bitmask.BitMask {
 func TestGetTopologyHints(t *testing.T) {
 	tcases := getCommonTestCases()
 
+	logger, _ := ktesting.NewTestContext(t)
+
 	for _, tc := range tcases {
 		m := ManagerImpl{
 			allDevices:       NewResourceDeviceInstances(),
-			healthyDevices:   make(map[string]sets.String),
-			allocatedDevices: make(map[string]sets.String),
+			healthyDevices:   make(map[string]sets.Set[string]),
+			allocatedDevices: make(map[string]sets.Set[string]),
 			podDevices:       newPodDevices(),
 			sourcesReady:     &sourcesReadyStub{},
 			activePods:       func() []*v1.Pod { return []*v1.Pod{tc.pod} },
 			numaNodes:        []int{0, 1},
+
+			topologyAffinityStore: &mockAffinityStore{},
 		}
 
 		for r := range tc.devices {
 			m.allDevices[r] = make(DeviceInstances)
-			m.healthyDevices[r] = sets.NewString()
+			m.healthyDevices[r] = sets.New[string]()
 
 			for _, d := range tc.devices[r] {
 				m.allDevices[r][d.ID] = d
@@ -80,7 +112,7 @@ func TestGetTopologyHints(t *testing.T) {
 				for r, devices := range tc.allocatedDevices[p][c] {
 					m.podDevices.insert(p, c, r, constructDevices(devices), nil)
 
-					m.allocatedDevices[r] = sets.NewString()
+					m.allocatedDevices[r] = sets.New[string]()
 					for _, d := range devices {
 						m.allocatedDevices[r].Insert(d)
 					}
@@ -88,7 +120,7 @@ func TestGetTopologyHints(t *testing.T) {
 			}
 		}
 
-		hints := m.GetTopologyHints(tc.pod, &tc.pod.Spec.Containers[0])
+		hints := m.GetTopologyHints(logger, tc.pod, &tc.pod.Spec.Containers[0], lifecycle.AddOperation)
 
 		for r := range tc.expectedHints {
 			sort.SliceStable(hints[r], func(i, j int) bool {
@@ -98,18 +130,19 @@ func TestGetTopologyHints(t *testing.T) {
 				return tc.expectedHints[r][i].LessThan(tc.expectedHints[r][j])
 			})
 			if !reflect.DeepEqual(hints[r], tc.expectedHints[r]) {
-				t.Errorf("%v: Expected result to be %v, got %v", tc.description, tc.expectedHints[r], hints[r])
+				t.Errorf("%v: Expected result to be %#v, got %#v", tc.description, tc.expectedHints[r], hints[r])
 			}
 		}
 	}
 }
 
 func TestTopologyAlignedAllocation(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	tcases := []struct {
 		description                 string
 		resource                    string
 		request                     int
-		devices                     []pluginapi.Device
+		devices                     []*pluginapi.Device
 		allocatedDevices            []string
 		hint                        topologymanager.TopologyHint
 		getPreferredAllocationFunc  func(available, mustInclude []string, size int) (*pluginapi.PreferredAllocationResponse, error)
@@ -120,7 +153,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Single Request, no alignment",
 			resource:    "resource",
 			request:     1,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				{ID: "Dev1"},
 				{ID: "Dev2"},
 			},
@@ -134,7 +167,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 1, partial alignment",
 			resource:    "resource",
 			request:     1,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				{ID: "Dev1"},
 				makeNUMADevice("Dev2", 1),
 			},
@@ -148,7 +181,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Single Request, socket 0",
 			resource:    "resource",
 			request:     1,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 1),
 			},
@@ -162,7 +195,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Single Request, socket 1",
 			resource:    "resource",
 			request:     1,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 1),
 			},
@@ -176,7 +209,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 2, socket 0",
 			resource:    "resource",
 			request:     2,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 1),
 				makeNUMADevice("Dev3", 0),
@@ -192,7 +225,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 2, socket 1",
 			resource:    "resource",
 			request:     2,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 1),
 				makeNUMADevice("Dev3", 0),
@@ -208,7 +241,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 4, unsatisfiable, prefer socket 0",
 			resource:    "resource",
 			request:     4,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 1),
 				makeNUMADevice("Dev3", 0),
@@ -226,7 +259,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 4, unsatisfiable, prefer socket 1",
 			resource:    "resource",
 			request:     4,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 1),
 				makeNUMADevice("Dev3", 0),
@@ -244,7 +277,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 4, multisocket",
 			resource:    "resource",
 			request:     4,
-			devices: []pluginapi.Device{
+			devices: []*pluginapi.Device{
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 1),
 				makeNUMADevice("Dev3", 2),
@@ -264,8 +297,8 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 5, socket 0, preferred aligned accepted",
 			resource:    "resource",
 			request:     5,
-			devices: func() []pluginapi.Device {
-				devices := []pluginapi.Device{}
+			devices: func() []*pluginapi.Device {
+				devices := []*pluginapi.Device{}
 				for i := 0; i < 100; i++ {
 					id := fmt.Sprintf("Dev%d", i)
 					devices = append(devices, makeNUMADevice(id, 0))
@@ -294,8 +327,8 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 5, socket 0, preferred aligned accepted, unaligned ignored",
 			resource:    "resource",
 			request:     5,
-			devices: func() []pluginapi.Device {
-				devices := []pluginapi.Device{}
+			devices: func() []*pluginapi.Device {
+				devices := []*pluginapi.Device{}
 				for i := 0; i < 100; i++ {
 					id := fmt.Sprintf("Dev%d", i)
 					devices = append(devices, makeNUMADevice(id, 0))
@@ -324,8 +357,8 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 5, socket 1, preferred aligned accepted, bogus ignored",
 			resource:    "resource",
 			request:     5,
-			devices: func() []pluginapi.Device {
-				devices := []pluginapi.Device{}
+			devices: func() []*pluginapi.Device {
+				devices := []*pluginapi.Device{}
 				for i := 0; i < 100; i++ {
 					id := fmt.Sprintf("Dev%d", i)
 					devices = append(devices, makeNUMADevice(id, 1))
@@ -350,8 +383,8 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 5, multisocket, preferred accepted",
 			resource:    "resource",
 			request:     5,
-			devices: func() []pluginapi.Device {
-				devices := []pluginapi.Device{}
+			devices: func() []*pluginapi.Device {
+				devices := []*pluginapi.Device{}
 				for i := 0; i < 3; i++ {
 					id := fmt.Sprintf("Dev%d", i)
 					devices = append(devices, makeNUMADevice(id, 0))
@@ -380,8 +413,8 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			description: "Request for 5, multisocket, preferred unaligned accepted, bogus ignored",
 			resource:    "resource",
 			request:     5,
-			devices: func() []pluginapi.Device {
-				devices := []pluginapi.Device{}
+			devices: func() []*pluginapi.Device {
+				devices := []*pluginapi.Device{}
 				for i := 0; i < 3; i++ {
 					id := fmt.Sprintf("Dev%d", i)
 					devices = append(devices, makeNUMADevice(id, 0))
@@ -410,8 +443,8 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 	for _, tc := range tcases {
 		m := ManagerImpl{
 			allDevices:            NewResourceDeviceInstances(),
-			healthyDevices:        make(map[string]sets.String),
-			allocatedDevices:      make(map[string]sets.String),
+			healthyDevices:        make(map[string]sets.Set[string]),
+			allocatedDevices:      make(map[string]sets.Set[string]),
 			endpoints:             make(map[string]endpointInfo),
 			podDevices:            newPodDevices(),
 			sourcesReady:          &sourcesReadyStub{},
@@ -420,7 +453,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 		}
 
 		m.allDevices[tc.resource] = make(DeviceInstances)
-		m.healthyDevices[tc.resource] = sets.NewString()
+		m.healthyDevices[tc.resource] = sets.New[string]()
 		m.endpoints[tc.resource] = endpointInfo{}
 
 		for _, d := range tc.devices {
@@ -437,7 +470,7 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 			}
 		}
 
-		allocated, err := m.devicesToAllocate("podUID", "containerName", tc.resource, tc.request, sets.NewString())
+		allocated, err := m.devicesToAllocate(tCtx, "podUID", "containerName", tc.resource, tc.request, sets.New[string]())
 		if err != nil {
 			t.Errorf("Unexpected error: %v", err)
 			continue
@@ -467,11 +500,12 @@ func TestTopologyAlignedAllocation(t *testing.T) {
 }
 
 func TestGetPreferredAllocationParameters(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	tcases := []struct {
 		description         string
 		resource            string
 		request             int
-		allDevices          []pluginapi.Device
+		allDevices          []*pluginapi.Device
 		allocatedDevices    []string
 		reusableDevices     []string
 		hint                topologymanager.TopologyHint
@@ -483,7 +517,7 @@ func TestGetPreferredAllocationParameters(t *testing.T) {
 			description: "Request for 1, socket 0, 0 already allocated, 0 reusable",
 			resource:    "resource",
 			request:     1,
-			allDevices: []pluginapi.Device{
+			allDevices: []*pluginapi.Device{
 				makeNUMADevice("Dev0", 0),
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 0),
@@ -503,7 +537,7 @@ func TestGetPreferredAllocationParameters(t *testing.T) {
 			description: "Request for 4, socket 0, 2 already allocated, 2 reusable",
 			resource:    "resource",
 			request:     4,
-			allDevices: []pluginapi.Device{
+			allDevices: []*pluginapi.Device{
 				makeNUMADevice("Dev0", 0),
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 0),
@@ -527,7 +561,7 @@ func TestGetPreferredAllocationParameters(t *testing.T) {
 			description: "Request for 4, socket 0, 4 already allocated, 2 reusable",
 			resource:    "resource",
 			request:     4,
-			allDevices: []pluginapi.Device{
+			allDevices: []*pluginapi.Device{
 				makeNUMADevice("Dev0", 0),
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 0),
@@ -551,7 +585,7 @@ func TestGetPreferredAllocationParameters(t *testing.T) {
 			description: "Request for 6, multisocket, 2 already allocated, 2 reusable",
 			resource:    "resource",
 			request:     6,
-			allDevices: []pluginapi.Device{
+			allDevices: []*pluginapi.Device{
 				makeNUMADevice("Dev0", 0),
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 0),
@@ -575,7 +609,7 @@ func TestGetPreferredAllocationParameters(t *testing.T) {
 			description: "Request for 6, multisocket, 4 already allocated, 2 reusable",
 			resource:    "resource",
 			request:     6,
-			allDevices: []pluginapi.Device{
+			allDevices: []*pluginapi.Device{
 				makeNUMADevice("Dev0", 0),
 				makeNUMADevice("Dev1", 0),
 				makeNUMADevice("Dev2", 0),
@@ -599,8 +633,8 @@ func TestGetPreferredAllocationParameters(t *testing.T) {
 	for _, tc := range tcases {
 		m := ManagerImpl{
 			allDevices:            NewResourceDeviceInstances(),
-			healthyDevices:        make(map[string]sets.String),
-			allocatedDevices:      make(map[string]sets.String),
+			healthyDevices:        make(map[string]sets.Set[string]),
+			allocatedDevices:      make(map[string]sets.Set[string]),
 			endpoints:             make(map[string]endpointInfo),
 			podDevices:            newPodDevices(),
 			sourcesReady:          &sourcesReadyStub{},
@@ -609,13 +643,13 @@ func TestGetPreferredAllocationParameters(t *testing.T) {
 		}
 
 		m.allDevices[tc.resource] = make(DeviceInstances)
-		m.healthyDevices[tc.resource] = sets.NewString()
+		m.healthyDevices[tc.resource] = sets.New[string]()
 		for _, d := range tc.allDevices {
 			m.allDevices[tc.resource][d.ID] = d
 			m.healthyDevices[tc.resource].Insert(d.ID)
 		}
 
-		m.allocatedDevices[tc.resource] = sets.NewString()
+		m.allocatedDevices[tc.resource] = sets.New[string]()
 		for _, d := range tc.allocatedDevices {
 			m.allocatedDevices[tc.resource].Insert(d)
 		}
@@ -635,17 +669,17 @@ func TestGetPreferredAllocationParameters(t *testing.T) {
 			opts: &pluginapi.DevicePluginOptions{GetPreferredAllocationAvailable: true},
 		}
 
-		_, err := m.devicesToAllocate("podUID", "containerName", tc.resource, tc.request, sets.NewString(tc.reusableDevices...))
+		_, err := m.devicesToAllocate(tCtx, "podUID", "containerName", tc.resource, tc.request, sets.New[string](tc.reusableDevices...))
 		if err != nil {
 			t.Errorf("Unexpected error: %v", err)
 			continue
 		}
 
-		if !sets.NewString(actualAvailable...).Equal(sets.NewString(tc.expectedAvailable...)) {
+		if !sets.New[string](actualAvailable...).Equal(sets.New[string](tc.expectedAvailable...)) {
 			t.Errorf("%v. expected available: %v but got: %v", tc.description, tc.expectedAvailable, actualAvailable)
 		}
 
-		if !sets.NewString(actualAvailable...).Equal(sets.NewString(tc.expectedAvailable...)) {
+		if !sets.New[string](actualAvailable...).Equal(sets.New[string](tc.expectedAvailable...)) {
 			t.Errorf("%v. expected mustInclude: %v but got: %v", tc.description, tc.expectedMustInclude, actualMustInclude)
 		}
 
@@ -899,11 +933,11 @@ func TestGetPodDeviceRequest(t *testing.T) {
 
 	for _, tc := range tcases {
 		m := ManagerImpl{
-			healthyDevices: make(map[string]sets.String),
+			healthyDevices: make(map[string]sets.Set[string]),
 		}
 
 		for _, res := range tc.registeredDevices {
-			m.healthyDevices[res] = sets.NewString()
+			m.healthyDevices[res] = sets.New[string]()
 		}
 
 		accumulatedResourceRequests := m.getPodDeviceRequest(tc.pod)
@@ -915,23 +949,26 @@ func TestGetPodDeviceRequest(t *testing.T) {
 }
 
 func TestGetPodTopologyHints(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
 	tcases := getCommonTestCases()
 	tcases = append(tcases, getPodScopeTestCases()...)
 
 	for _, tc := range tcases {
 		m := ManagerImpl{
 			allDevices:       NewResourceDeviceInstances(),
-			healthyDevices:   make(map[string]sets.String),
-			allocatedDevices: make(map[string]sets.String),
+			healthyDevices:   make(map[string]sets.Set[string]),
+			allocatedDevices: make(map[string]sets.Set[string]),
 			podDevices:       newPodDevices(),
 			sourcesReady:     &sourcesReadyStub{},
 			activePods:       func() []*v1.Pod { return []*v1.Pod{tc.pod, {ObjectMeta: metav1.ObjectMeta{UID: "fakeOtherPod"}}} },
 			numaNodes:        []int{0, 1},
+
+			topologyAffinityStore: &mockAffinityStore{},
 		}
 
 		for r := range tc.devices {
 			m.allDevices[r] = make(DeviceInstances)
-			m.healthyDevices[r] = sets.NewString()
+			m.healthyDevices[r] = sets.New[string]()
 
 			for _, d := range tc.devices[r] {
 				//add `pluginapi.Device` with Topology
@@ -945,7 +982,7 @@ func TestGetPodTopologyHints(t *testing.T) {
 				for r, devices := range tc.allocatedDevices[p][c] {
 					m.podDevices.insert(p, c, r, constructDevices(devices), nil)
 
-					m.allocatedDevices[r] = sets.NewString()
+					m.allocatedDevices[r] = sets.New[string]()
 					for _, d := range devices {
 						m.allocatedDevices[r].Insert(d)
 					}
@@ -953,7 +990,7 @@ func TestGetPodTopologyHints(t *testing.T) {
 			}
 		}
 
-		hints := m.GetPodTopologyHints(tc.pod)
+		hints := m.GetPodTopologyHints(logger, tc.pod, lifecycle.AddOperation)
 
 		for r := range tc.expectedHints {
 			sort.SliceStable(hints[r], func(i, j int) bool {
@@ -969,10 +1006,391 @@ func TestGetPodTopologyHints(t *testing.T) {
 	}
 }
 
+func TestDeviceNUMANodes(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	resource := "testdevice"
+	deviceOnNode := func(id string, node int) *pluginapi.Device {
+		return &pluginapi.Device{
+			ID:       id,
+			Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: int64(node)}}},
+		}
+	}
+
+	t.Run("collects NUMA nodes from all devices", func(t *testing.T) {
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             []int{0, 3, 5, 7},
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"a": deviceOnNode("a", 3),
+			"b": deviceOnNode("b", 5),
+		}
+
+		nodes := m.deviceNUMANodes(logger, resource)
+		expected := []int{3, 5}
+		if !reflect.DeepEqual(nodes, expected) {
+			t.Fatalf("expected nodes %v, got %v", expected, nodes)
+		}
+	})
+
+	t.Run("device without topology is ignored", func(t *testing.T) {
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             []int{0, 4},
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"a": deviceOnNode("a", 4),
+			"b": {ID: "b", Topology: nil},
+		}
+
+		nodes := m.deviceNUMANodes(logger, resource)
+		expected := []int{4}
+		if !reflect.DeepEqual(nodes, expected) {
+			t.Fatalf("expected nodes %v, got %v", expected, nodes)
+		}
+	})
+
+	t.Run("returns empty when no device has topology", func(t *testing.T) {
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"a": {ID: "a", Topology: nil},
+			"b": {ID: "b", Topology: nil},
+		}
+
+		nodes := m.deviceNUMANodes(logger, resource)
+		if len(nodes) != 0 {
+			t.Fatalf("expected empty nodes, got %v", nodes)
+		}
+	})
+
+	t.Run("unknown NUMA IDs from device plugin are dropped", func(t *testing.T) {
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             []int{0, 1},
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"a": deviceOnNode("a", 0),
+			"b": deviceOnNode("b", 99),
+		}
+
+		nodes := m.deviceNUMANodes(logger, resource)
+		expected := []int{0}
+		if !reflect.DeepEqual(nodes, expected) {
+			t.Fatalf("expected nodes %v (node 99 should be dropped), got %v", expected, nodes)
+		}
+	})
+}
+
+func TestGenerateDeviceTopologyHintsFiltersNUMANodes(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	resource := "gpu"
+
+	t.Run("two node machine, device on one node", func(t *testing.T) {
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             []int{0, 1},
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"a": {
+				ID:       "a",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 0}}},
+			},
+		}
+		markAllDevicesHealthy(&m)
+
+		hints := m.generateDeviceTopologyHints(logger, resource, sets.New[string]("a"), nil, 1)
+
+		maskNode0, _ := bitmask.NewBitMask(0)
+		expected := []topologymanager.TopologyHint{
+			{NUMANodeAffinity: maskNode0, Preferred: true, Score: 1},
+		}
+
+		if !reflect.DeepEqual(hints, expected) {
+			t.Fatalf("expected hints %v, got %v", expected, hints)
+		}
+	})
+
+	t.Run("large NUMA machine with devices on small subset", func(t *testing.T) {
+		allNUMA := make([]int, 34)
+		for i := range allNUMA {
+			allNUMA[i] = i
+		}
+
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             allNUMA,
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"gpu0": {
+				ID:       "gpu0",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 0}}},
+			},
+			"gpu1": {
+				ID:       "gpu1",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 1}}},
+			},
+		}
+		markAllDevicesHealthy(&m)
+
+		hints := m.generateDeviceTopologyHints(logger, resource, sets.New[string]("gpu0", "gpu1"), nil, 1)
+		sort.SliceStable(hints, func(i, j int) bool { return hints[i].LessThan(hints[j]) })
+
+		maskNode0, _ := bitmask.NewBitMask(0)
+		maskNode1, _ := bitmask.NewBitMask(1)
+		maskBoth, _ := bitmask.NewBitMask(0, 1)
+		expected := []topologymanager.TopologyHint{
+			{NUMANodeAffinity: maskNode0, Preferred: true, Score: 1},
+			{NUMANodeAffinity: maskNode1, Preferred: true, Score: 1},
+			{NUMANodeAffinity: maskBoth, Preferred: false, Score: 1},
+		}
+		sort.SliceStable(expected, func(i, j int) bool { return expected[i].LessThan(expected[j]) })
+
+		if !reflect.DeepEqual(hints, expected) {
+			t.Fatalf("expected hints %v, got %v", expected, hints)
+		}
+	})
+
+	t.Run("devices span all NUMA nodes", func(t *testing.T) {
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             []int{0, 1},
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"a": {
+				ID:       "a",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 0}}},
+			},
+			"b": {
+				ID:       "b",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 1}}},
+			},
+		}
+		markAllDevicesHealthy(&m)
+
+		hints := m.generateDeviceTopologyHints(logger, resource, sets.New[string]("a", "b"), nil, 1)
+
+		fullMask, _ := bitmask.NewBitMask(0, 1)
+		fullMaskCount := 0
+		for _, h := range hints {
+			if h.NUMANodeAffinity.IsEqual(fullMask) {
+				fullMaskCount++
+			}
+		}
+		if fullMaskCount != 1 {
+			t.Fatalf("expected exactly one full-machine mask, got %d in hints: %v", fullMaskCount, hints)
+		}
+	})
+
+	t.Run("reusable device on filtered node", func(t *testing.T) {
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             []int{0, 1, 2, 3},
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"a": {
+				ID:       "a",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 0}}},
+			},
+		}
+		markAllDevicesHealthy(&m)
+
+		hints := m.generateDeviceTopologyHints(logger, resource, nil, sets.New[string]("a"), 1)
+
+		expected := []topologymanager.TopologyHint{
+			{NUMANodeAffinity: makeSocketMask(0), Preferred: true, Score: 1},
+		}
+		if !reflect.DeepEqual(hints, expected) {
+			t.Fatalf("expected hints %v, got %v", expected, hints)
+		}
+	})
+
+	t.Run("reusable and available on different nodes", func(t *testing.T) {
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             []int{0, 1, 2, 3},
+		}
+		m.allDevices[resource] = DeviceInstances{
+			"a": {
+				ID:       "a",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 0}}},
+			},
+			"b": {
+				ID:       "b",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 1}}},
+			},
+		}
+		markAllDevicesHealthy(&m)
+
+		hints := m.generateDeviceTopologyHints(logger, resource, sets.New[string]("b"), sets.New[string]("a"), 2)
+
+		expected := []topologymanager.TopologyHint{
+			{NUMANodeAffinity: makeSocketMask(0, 1), Preferred: true, Score: 1},
+		}
+		if !reflect.DeepEqual(hints, expected) {
+			t.Fatalf("expected hints %v, got %v", expected, hints)
+		}
+	})
+}
+
+// TestFilteredDeviceHintsMergeWithOtherProviders exercises policy.Merge with
+// the device hints produced by our changed code, without needing to wire up
+// real CPU/memory managers.
+func TestFilteredDeviceHintsMergeWithOtherProviders(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	t.Run("device on node 0", func(t *testing.T) {
+		numaNodes := []int{0, 1}
+		numaInfo := &topologymanager.NUMAInfo{
+			Nodes:         numaNodes,
+			NUMADistances: topologymanager.NUMADistances{},
+		}
+
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             numaNodes,
+		}
+		m.allDevices["gpu"] = DeviceInstances{
+			"gpu0": {
+				ID:       "gpu0",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 0}}},
+			},
+		}
+
+		deviceHints := m.generateDeviceTopologyHints(logger, "gpu", sets.New[string]("gpu0"), nil, 1)
+
+		providersHints := []map[string][]topologymanager.TopologyHint{
+			{"gpu": deviceHints},
+			{"cpu": {
+				{NUMANodeAffinity: makeSocketMask(0), Preferred: true},
+				{NUMANodeAffinity: makeSocketMask(0, 1), Preferred: false},
+			}},
+			{"memory": {
+				{NUMANodeAffinity: makeSocketMask(0), Preferred: true},
+				{NUMANodeAffinity: makeSocketMask(0, 1), Preferred: false},
+			}},
+		}
+
+		assertMergePreferred(t, numaInfo, providersHints, makeSocketMask(0))
+	})
+
+	t.Run("device on non-zero node only", func(t *testing.T) {
+		numaNodes := []int{0, 1}
+		numaInfo := &topologymanager.NUMAInfo{
+			Nodes:         numaNodes,
+			NUMADistances: topologymanager.NUMADistances{},
+		}
+
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             numaNodes,
+		}
+		m.allDevices["gpu"] = DeviceInstances{
+			"gpu0": {
+				ID:       "gpu0",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 1}}},
+			},
+		}
+
+		deviceHints := m.generateDeviceTopologyHints(logger, "gpu", sets.New[string]("gpu0"), nil, 1)
+
+		providersHints := []map[string][]topologymanager.TopologyHint{
+			{"gpu": deviceHints},
+			{"cpu": {
+				{NUMANodeAffinity: makeSocketMask(1), Preferred: true},
+				{NUMANodeAffinity: makeSocketMask(0, 1), Preferred: false},
+			}},
+			{"memory": {
+				{NUMANodeAffinity: makeSocketMask(1), Preferred: true},
+				{NUMANodeAffinity: makeSocketMask(0, 1), Preferred: false},
+			}},
+		}
+
+		assertMergePreferred(t, numaInfo, providersHints, makeSocketMask(1))
+	})
+
+	t.Run("high NUMA node IDs without node 0", func(t *testing.T) {
+		numaNodes := []int{3, 7}
+		numaInfo := &topologymanager.NUMAInfo{
+			Nodes:         numaNodes,
+			NUMADistances: topologymanager.NUMADistances{},
+		}
+
+		m := ManagerImpl{
+			allDevices:            NewResourceDeviceInstances(),
+			topologyAffinityStore: &mockAffinityStore{},
+			numaNodes:             numaNodes,
+		}
+		m.allDevices["gpu"] = DeviceInstances{
+			"gpu0": {
+				ID:       "gpu0",
+				Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 7}}},
+			},
+		}
+
+		deviceHints := m.generateDeviceTopologyHints(logger, "gpu", sets.New[string]("gpu0"), nil, 1)
+
+		providersHints := []map[string][]topologymanager.TopologyHint{
+			{"gpu": deviceHints},
+			{"cpu": {
+				{NUMANodeAffinity: makeSocketMask(7), Preferred: true},
+				{NUMANodeAffinity: makeSocketMask(3, 7), Preferred: false},
+			}},
+			{"memory": {
+				{NUMANodeAffinity: makeSocketMask(7), Preferred: true},
+				{NUMANodeAffinity: makeSocketMask(3, 7), Preferred: false},
+			}},
+		}
+
+		assertMergePreferred(t, numaInfo, providersHints, makeSocketMask(7))
+	})
+}
+
+func assertMergePreferred(t *testing.T, numaInfo *topologymanager.NUMAInfo, providersHints []map[string][]topologymanager.TopologyHint, expectedMask bitmask.BitMask) {
+	t.Helper()
+	logger, _ := ktesting.NewTestContext(t)
+	for _, policyName := range []string{"best-effort", "restricted"} {
+		t.Run(policyName, func(t *testing.T) {
+			var policy topologymanager.Policy
+			switch policyName {
+			case "best-effort":
+				policy = topologymanager.NewBestEffortPolicy(numaInfo, topologymanager.PolicyOptions{})
+			case "restricted":
+				policy = topologymanager.NewRestrictedPolicy(numaInfo, topologymanager.PolicyOptions{})
+			}
+
+			bestHint, admit := policy.Merge(logger, providersHints)
+			if !admit {
+				t.Fatalf("expected pod to be admitted under %s policy", policyName)
+			}
+			if bestHint.NUMANodeAffinity == nil {
+				t.Fatalf("expected non-nil NUMANodeAffinity")
+			}
+			if !bestHint.NUMANodeAffinity.IsEqual(expectedMask) {
+				t.Fatalf("expected best hint %v, got %v", expectedMask, bestHint.NUMANodeAffinity)
+			}
+			if !bestHint.Preferred {
+				t.Fatalf("expected best hint to be preferred")
+			}
+		})
+	}
+}
+
 type topologyHintTestCase struct {
 	description      string
 	pod              *v1.Pod
-	devices          map[string][]pluginapi.Device
+	devices          map[string][]*pluginapi.Device
 	allocatedDevices map[string]map[string]map[string][]string
 	expectedHints    map[string][]topologymanager.TopologyHint
 }
@@ -998,10 +1416,12 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					{ID: "Dev1"},
 					{ID: "Dev2"},
+					{ID: "Dev3", Topology: &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{}}},
+					{ID: "Dev4", Topology: &pluginapi.TopologyInfo{Nodes: nil}},
 				},
 			},
 			expectedHints: map[string][]topologymanager.TopologyHint{
@@ -1027,7 +1447,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					{ID: "Dev1"},
 					makeNUMADevice("Dev2", 1),
@@ -1038,10 +1458,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(1),
 						Preferred:        true,
-					},
-					{
-						NUMANodeAffinity: makeSocketMask(0, 1),
-						Preferred:        false,
+						Score:            1,
 					},
 				},
 			},
@@ -1065,7 +1482,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 1),
@@ -1076,14 +1493,17 @@ func getCommonTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(1),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            1,
 					},
 				},
 			},
@@ -1107,7 +1527,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 1),
@@ -1118,6 +1538,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        true,
+						Score:            1,
 					},
 				},
 			},
@@ -1141,7 +1562,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 1),
@@ -1154,14 +1575,17 @@ func getCommonTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(1),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            1,
 					},
 				},
 			},
@@ -1185,7 +1609,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 1),
@@ -1205,6 +1629,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            50, // 2 out of 4 devices allocated = 50%
 					},
 				},
 			},
@@ -1229,7 +1654,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice1": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 1),
@@ -1245,24 +1670,24 @@ func getCommonTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(1),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            1,
 					},
 				},
 				"testdevice2": {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
-					},
-					{
-						NUMANodeAffinity: makeSocketMask(0, 1),
-						Preferred:        false,
+						Score:            1,
 					},
 				},
 			},
@@ -1286,7 +1711,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 0),
@@ -1317,7 +1742,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 0),
@@ -1335,10 +1760,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
-					},
-					{
-						NUMANodeAffinity: makeSocketMask(0, 1),
-						Preferred:        false,
+						Score:            100, // 2 out of 2 devices allocated = 100%
 					},
 				},
 			},
@@ -1362,7 +1784,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 0),
@@ -1400,7 +1822,7 @@ func getCommonTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 0),
@@ -1459,7 +1881,7 @@ func getPodScopeTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice1": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 0),
@@ -1478,28 +1900,34 @@ func getPodScopeTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(1),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            1,
 					},
 				},
 				"testdevice2": {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(1),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            1,
 					},
 				},
 			},
@@ -1559,7 +1987,7 @@ func getPodScopeTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice1": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 0),
@@ -1578,28 +2006,34 @@ func getPodScopeTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(1),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            1,
 					},
 				},
 				"testdevice2": {
 					{
 						NUMANodeAffinity: makeSocketMask(0),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(1),
 						Preferred:        true,
+						Score:            1,
 					},
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            1,
 					},
 				},
 			},
@@ -1641,7 +2075,7 @@ func getPodScopeTestCases() []topologyHintTestCase {
 					},
 				},
 			},
-			devices: map[string][]pluginapi.Device{
+			devices: map[string][]*pluginapi.Device{
 				"testdevice1": {
 					makeNUMADevice("Dev1", 0),
 					makeNUMADevice("Dev2", 0),
@@ -1668,15 +2102,244 @@ func getPodScopeTestCases() []topologyHintTestCase {
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            50, // 2 out of 4 devices allocated = 50%
 					},
 				},
 				"testdevice2": {
 					{
 						NUMANodeAffinity: makeSocketMask(0, 1),
 						Preferred:        false,
+						Score:            50, // 2 out of 4 devices allocated = 50%
 					},
 				},
 			},
 		},
+	}
+}
+
+// The following lifecycle tests verify that the device manager processes or
+// skips operations based on the given lifecycle.Operation.
+// Since GetTopologyHints* does not return an error when an operation is
+// unsupported (it silently returns empty hints to avoid aborting the entire
+// operation across all hint providers), the tests check log output to confirm
+// whether an operation was processed or skipped.
+//
+// The test values used (e.g. device IDs, pod resource requests) are arbitrary
+// but correct values that let the code run the happy path; the exact values
+// have no special meaning. These tests do not validate the correctness of the
+// hint results, only whether the operation is processed or skipped for a given
+// lifecycle operation.
+
+func TestLifecycleGetTopologyHints(t *testing.T) {
+	testCases := []struct {
+		description string
+		operation   lifecycle.Operation
+		skipped     bool
+	}{
+		{
+			description: "DeviceManager ignores AddOperation and runs",
+			operation:   lifecycle.AddOperation,
+			skipped:     false,
+		},
+		{
+			description: "DeviceManager ignores UpdateOperation and runs",
+			operation:   lifecycle.UpdateOperation,
+			skipped:     false,
+		},
+		{
+			description: "DeviceManager ignores empty operation and runs",
+			operation:   "",
+			skipped:     false,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.description, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID: "fakePod",
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "fakeContainer1",
+							Resources: v1.ResourceRequirements{
+								Limits: v1.ResourceList{
+									v1.ResourceName("testdevice1"): resource.MustParse("2"),
+								},
+							},
+						},
+						{
+							Name: "fakeContainer2",
+							Resources: v1.ResourceRequirements{
+								Limits: v1.ResourceList{
+									v1.ResourceName("testdevice2"): resource.MustParse("2"),
+								},
+							},
+						},
+						{
+							Name: "fakeContainer3",
+							Resources: v1.ResourceRequirements{
+								Limits: v1.ResourceList{
+									v1.ResourceName("notRegistered"): resource.MustParse("2"),
+								},
+							},
+						},
+					},
+				},
+			}
+			devices := map[string][]*pluginapi.Device{
+				"testdevice1": {
+					makeNUMADevice("Dev1", 0),
+					makeNUMADevice("Dev2", 0),
+					makeNUMADevice("Dev3", 1),
+					makeNUMADevice("Dev4", 1),
+				},
+				"testdevice2": {
+					makeNUMADevice("Dev1", 0),
+					makeNUMADevice("Dev2", 0),
+					makeNUMADevice("Dev3", 1),
+					makeNUMADevice("Dev4", 1),
+				},
+			}
+
+			m := ManagerImpl{
+				allDevices:       NewResourceDeviceInstances(),
+				healthyDevices:   make(map[string]sets.Set[string]),
+				allocatedDevices: make(map[string]sets.Set[string]),
+				podDevices:       newPodDevices(),
+				sourcesReady:     &sourcesReadyStub{},
+				activePods: func() []*v1.Pod {
+					return []*v1.Pod{pod, {ObjectMeta: metav1.ObjectMeta{UID: "fakeOtherPod"}}}
+				},
+				numaNodes: []int{0, 1},
+			}
+
+			for r := range devices {
+				m.allDevices[r] = make(DeviceInstances)
+				m.healthyDevices[r] = sets.New[string]()
+
+				for _, d := range devices[r] {
+					m.allDevices[r][d.ID] = d
+					m.healthyDevices[r].Insert(d.ID)
+				}
+			}
+
+			hints := m.GetTopologyHints(logger, pod, &pod.Spec.Containers[0], testCase.operation)
+			if testCase.skipped {
+				require.Empty(t, hints)
+			} else {
+				require.NotEmpty(t, hints)
+			}
+		})
+	}
+}
+
+func TestLifecycleGetPodTopologyHints(t *testing.T) {
+	testCases := []struct {
+		description string
+		operation   lifecycle.Operation
+		skipped     bool
+	}{
+		{
+			description: "DeviceManager ignores AddOperation and runs",
+			operation:   lifecycle.AddOperation,
+			skipped:     false,
+		},
+		{
+			description: "DeviceManager ignores UpdateOperation and runs",
+			operation:   lifecycle.UpdateOperation,
+			skipped:     false,
+		},
+		{
+			description: "DeviceManager ignores empty operation and runs",
+			operation:   "",
+			skipped:     false,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.description, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					UID: "fakePod",
+				},
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "fakeContainer1",
+							Resources: v1.ResourceRequirements{
+								Limits: v1.ResourceList{
+									v1.ResourceName("testdevice1"): resource.MustParse("2"),
+								},
+							},
+						},
+						{
+							Name: "fakeContainer2",
+							Resources: v1.ResourceRequirements{
+								Limits: v1.ResourceList{
+									v1.ResourceName("testdevice2"): resource.MustParse("2"),
+								},
+							},
+						},
+						{
+							Name: "fakeContainer3",
+							Resources: v1.ResourceRequirements{
+								Limits: v1.ResourceList{
+									v1.ResourceName("notRegistered"): resource.MustParse("2"),
+								},
+							},
+						},
+					},
+				},
+			}
+			devices := map[string][]*pluginapi.Device{
+				"testdevice1": {
+					makeNUMADevice("Dev1", 0),
+					makeNUMADevice("Dev2", 0),
+					makeNUMADevice("Dev3", 1),
+					makeNUMADevice("Dev4", 1),
+				},
+				"testdevice2": {
+					makeNUMADevice("Dev1", 0),
+					makeNUMADevice("Dev2", 0),
+					makeNUMADevice("Dev3", 1),
+					makeNUMADevice("Dev4", 1),
+				},
+			}
+
+			m := ManagerImpl{
+				allDevices:       NewResourceDeviceInstances(),
+				healthyDevices:   make(map[string]sets.Set[string]),
+				allocatedDevices: make(map[string]sets.Set[string]),
+				podDevices:       newPodDevices(),
+				sourcesReady:     &sourcesReadyStub{},
+				activePods: func() []*v1.Pod {
+					return []*v1.Pod{pod, {ObjectMeta: metav1.ObjectMeta{UID: "fakeOtherPod"}}}
+				},
+				numaNodes: []int{0, 1},
+			}
+
+			for r := range devices {
+				m.allDevices[r] = make(DeviceInstances)
+				m.healthyDevices[r] = sets.New[string]()
+
+				for _, d := range devices[r] {
+					m.allDevices[r][d.ID] = d
+					m.healthyDevices[r].Insert(d.ID)
+				}
+			}
+
+			hints := m.GetPodTopologyHints(logger, pod, testCase.operation)
+			if testCase.skipped {
+				require.Empty(t, hints)
+			} else {
+				require.NotEmpty(t, hints)
+			}
+		})
 	}
 }

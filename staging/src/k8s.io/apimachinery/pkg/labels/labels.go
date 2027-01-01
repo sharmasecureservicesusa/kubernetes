@@ -31,6 +31,9 @@ type Labels interface {
 
 	// Get returns the value for the provided label.
 	Get(label string) (value string)
+
+	// Lookup returns the value for the provided label if it exists and whether the provided label exist
+	Lookup(label string) (value string, exists bool)
 }
 
 // Set is a map of label:value. It implements Labels.
@@ -59,6 +62,12 @@ func (ls Set) Get(label string) string {
 	return ls[label]
 }
 
+// Lookup returns the value for the provided label if it exists and whether the provided label exist
+func (ls Set) Lookup(label string) (string, bool) {
+	val, exists := ls[label]
+	return val, exists
+}
+
 // AsSelector converts labels into a selectors. It does not
 // perform any validation, which means the server will reject
 // the request if the Set contains invalid values.
@@ -77,6 +86,8 @@ func (ls Set) AsValidatedSelector() (Selector, error) {
 // perform any validation.
 // According to our measurements this is significantly faster
 // in codepaths that matter at high scale.
+// Note: this method copies the Set; if the Set is immutable, consider wrapping it with ValidatedSetSelector
+// instead, which does not copy.
 func (ls Set) AsSelectorPreValidated() Selector {
 	return SelectorFromValidatedSet(ls)
 }
@@ -152,20 +163,41 @@ func ConvertSelectorToLabelsMap(selector string, opts ...field.PathOption) (Set,
 		return labelsMap, nil
 	}
 
-	labels := strings.Split(selector, ",")
-	for _, label := range labels {
-		l := strings.Split(label, "=")
-		if len(l) != 2 {
-			return labelsMap, fmt.Errorf("invalid selector: %s", l)
+	labels := strings.SplitSeq(selector, ",")
+	for label := range labels {
+		key, value, ok := strings.Cut(label, "=")
+		if !ok {
+			return labelsMap, fmt.Errorf("invalid selector: %s", label)
 		}
-		key := strings.TrimSpace(l[0])
+		key = strings.TrimSpace(key)
 		if err := validateLabelKey(key, field.ToPath(opts...)); err != nil {
 			return labelsMap, err
 		}
-		value := strings.TrimSpace(l[1])
+		value = strings.TrimSpace(value)
 		if err := validateLabelValue(key, value, field.ToPath(opts...)); err != nil {
 			return labelsMap, err
 		}
+		labelsMap[key] = value
+	}
+	return labelsMap, nil
+}
+
+// ConvertValidatedSelectorToLabelsMap converts a validated selector string to labels map
+func ConvertValidatedSelectorToLabelsMap(selector string) (Set, error) {
+	labelsMap := Set{}
+
+	if len(selector) == 0 {
+		return labelsMap, nil
+	}
+
+	labels := strings.SplitSeq(selector, ",")
+	for label := range labels {
+		key, value, ok := strings.Cut(label, "=")
+		if !ok {
+			return labelsMap, fmt.Errorf("invalid selector: %s", label)
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
 		labelsMap[key] = value
 	}
 	return labelsMap, nil

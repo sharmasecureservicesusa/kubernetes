@@ -15,10 +15,10 @@
 IMAGE=gcr.io/k8s-staging-addon-manager/kube-addon-manager
 ARCH?=amd64
 TEMP_DIR:=$(shell mktemp -d)
-VERSION=v9.1.4
-KUBECTL_VERSION?=v1.20.2
+VERSION=v9.1.8
+KUBECTL_VERSION?=v1.32.2
 
-BASEIMAGE=k8s.gcr.io/debian-base-$(ARCH):v1.0.0
+BASEIMAGE=registry.k8s.io/build-image/debian-base-$(ARCH):trixie-v1.0.1
 
 SUDO=$(if $(filter 0,$(shell id -u)),,sudo)
 

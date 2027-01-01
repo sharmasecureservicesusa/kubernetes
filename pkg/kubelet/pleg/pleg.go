@@ -17,11 +17,24 @@ limitations under the License.
 package pleg
 
 import (
+	"context"
+	"time"
+
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 )
 
 // PodLifeCycleEventType define the event type of pod life cycle events.
 type PodLifeCycleEventType string
+
+type RelistDuration struct {
+	// The period for relisting.
+	RelistPeriod time.Duration
+	// The relisting threshold needs to be greater than the relisting period +
+	// the relisting time, which can vary significantly. Set a conservative
+	// threshold to avoid flipping between healthy and unhealthy.
+	RelistThreshold time.Duration
+}
 
 const (
 	// ContainerStarted - event type when the new state of container is running.
@@ -51,7 +64,20 @@ type PodLifecycleEvent struct {
 
 // PodLifecycleEventGenerator contains functions for generating pod life cycle events.
 type PodLifecycleEventGenerator interface {
-	Start()
+	Start(ctx context.Context)
 	Watch() chan *PodLifecycleEvent
 	Healthy() (bool, error)
+	// RequestReinspect flags the pod for reinspection on the next Relist iteration.
+	RequestReinspect(podUID types.UID)
+	// RequestRelist queues up the pod for an on-demand relist.
+	RequestRelist(logger klog.Logger, podUID types.UID)
+	// SuspendRelist holds back relist observations for the pod while it is being synced.
+	// Any relist (on-demand or global) that would observe a change for the pod is deferred
+	// until ResumeRelist is called.
+	SuspendRelist(podUID types.UID)
+	// ResumeRelist ends the suspension started by SuspendRelist and reports whether any relist
+	// was deferred during the suspension. It does not request a relist itself: the caller
+	// should request one (after recording its own sync time) if a relist was deferred and it
+	// is not already going to request one.
+	ResumeRelist(podUID types.UID) (relistDeferred bool)
 }
